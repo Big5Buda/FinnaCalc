@@ -140,6 +140,13 @@ function num(v: unknown): number | null {
  * the read-only orders route (and decoded by the iOS SnapTradeOrder model).
  */
 export function mapOrderRecord(o: any) {
+    const instrument = o?.universal_symbol
+    const kind = instrument?.type?.code
+    const currency = instrument?.currency?.code
+    const usdEquity = o?.option_symbol?.ticker ? false
+        : typeof kind === "string" && kind && typeof currency === "string" && currency
+            ? (kind === "cs" || kind === "et") && currency === "USD"
+            : null
     return {
         brokerageOrderId: o?.brokerage_order_id ?? null,
         status: o?.status ?? null,
@@ -152,5 +159,7 @@ export function mapOrderRecord(o: any) {
         orderType: o?.order_type ?? null,
         timeInForce: o?.time_in_force ?? null,
         timePlaced: o?.time_placed ?? null,
+        timeExecuted: typeof o?.time_executed === "string" ? o.time_executed : null,
+        usdEquity,
     }
 }
