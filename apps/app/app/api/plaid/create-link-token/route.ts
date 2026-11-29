@@ -1,6 +1,6 @@
 import { connectionLinkGuard } from "@/lib/connection-activity"
 import { verifiedAppUserId } from "@/lib/supabase-auth"
-import { paidFeatureError } from "@/lib/paid-feature-access"
+import { plaidFeatureError } from "@/lib/plaid-feature-access"
 import { NextResponse } from "next/server"
 import { CountryCode, Products } from "plaid"
 import { getPlaidClient, isPlaidConfigured } from "@/lib/plaid"
@@ -33,7 +33,7 @@ export async function POST(req: Request) {
     }
 
     const userId = await verifiedAppUserId(req)
-    const accessError = await paidFeatureError(userId, product === "investments" ? "investing" : "budgeting")
+    const accessError = await plaidFeatureError(userId, product === "investments" ? "investing" : "budgeting")
     if (accessError) return accessError
 
     const cleanupError = await connectionLinkGuard(userId!)

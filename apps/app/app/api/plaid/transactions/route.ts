@@ -1,10 +1,11 @@
-import { paidFeatureError } from "@/lib/paid-feature-access"
+import { plaidFeatureError } from "@/lib/plaid-feature-access"
 import { NextRequest, NextResponse } from "next/server"
 import { getPlaidClient, isPlaidConfigured } from "@/lib/plaid"
 import { BankConnectionLimitError, BankConnectionOwnershipError, loadItems } from "@/lib/plaid-items"
 import { linkBankForUser } from "@/lib/plaid-bank-link"
 import { verifiedAppUserId } from "@/lib/supabase-auth"
 import { readTransactionPages } from "@/lib/plaid-transaction-pages"
+import { plaidTransferEvidence } from "@/lib/plaid-transfer-evidence"
 
 export interface BankTransaction {
     date: string
@@ -12,6 +13,14 @@ export interface BankTransaction {
     amount: number // Plaid convention: positive = money out (expense), negative = money in (income)
     category: string // Plaid personal_finance_category primary (e.g. FOOD_AND_DRINK)
     currency: string
+    accountId: string
+    transactionId: string
+    pending: boolean
+    reportedCurrency: string | null
+    pendingTransactionId?: string
+    detailedCategory?: string
+    paymentReference?: string
+    providerName?: string
 }
 
 /** One linked account, with the balance as of this read. */
@@ -21,11 +30,13 @@ export interface BankAccountBalance {
     mask: string | null
     type: string | null
     subtype: string | null
+    institution?: string
     /** Ledger balance. null when Plaid has none for the account type. */
     current: number | null
     /** Spendable now — differs from `current` by pending activity. */
     available: number | null
     currency: string
+    reportedCurrency: string | null
 }
 
 /**
@@ -56,7 +67,7 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ error: "Sign in to connect a bank." }, { status: 401 })
     }
 
-    const accessError = await paidFeatureError(appUserId, "budgeting")
+    const accessError = await plaidFeatureError(appUserId, "budgeting")
     if (accessError) return accessError
 
     // No body at all is the refresh case, so a parse failure isn't an error.
@@ -112,10 +123,15 @@ export async function POST(req: NextRequest) {
                         name: t.merchant_name || t.name || "Transaction",
                         amount: t.amount,
                         category:
-                            (t as any).personal_finance_category?.primary ||
+                            t.personal_finance_category?.primary ||
                             (Array.isArray(t.category) ? t.category[0] : "") ||
                             "OTHER",
                         currency: t.iso_currency_code || "USD",
+                        accountId: t.account_id,
+                        transactionId: t.transaction_id,
+                        pending: t.pending,
+                        reportedCurrency: t.iso_currency_code ?? null,
+                        ...plaidTransferEvidence(t),
                     })
                 }
 
@@ -127,9 +143,11 @@ export async function POST(req: NextRequest) {
                         mask: a.mask ?? null,
                         type: (a.type as string) ?? null,
                         subtype: (a.subtype as string) ?? null,
+                        institution: item.institution ?? undefined,
                         current: a.balances?.current ?? null,
                         available: a.balances?.available ?? null,
                         currency: a.balances?.iso_currency_code || "USD",
+                        reportedCurrency: a.balances?.iso_currency_code ?? null,
                     })
                 }
             } catch (err: any) {

@@ -26,3 +26,7 @@ export function developerInvestingAccess(verifiedUserId: string | null): boolean
 export function developerAIAccess(verifiedUserId: string | null): boolean {
     return allowlisted("FINNACALC_DEVELOPER_AI_USER_IDS", verifiedUserId)
 }
+
+export function developerBankingAccess(verifiedUserId: string | null): boolean {
+    return allowlisted("FINNACALC_DEVELOPER_BANK_USER_IDS", verifiedUserId)
+}
