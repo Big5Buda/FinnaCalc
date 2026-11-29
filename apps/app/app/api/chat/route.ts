@@ -1,11 +1,12 @@
 import { streamText } from "ai";
-import { personalChatContext } from "@/lib/personal-chat-context";
 import { google } from "@ai-sdk/google";
 import { SECURITIES_FENCE, guardTextStream } from "@/lib/advice-guard";
 import { lastUserMessage, recordTranscript, type TranscriptSurface } from "@/lib/ai-transcript";
 import { verifiedAppUserId } from "@/lib/supabase-auth";
 import { requireAIConsentHeader } from "@/lib/ai-consent";
+import { personalChatContext } from "@/lib/personal-chat-context";
 import { FINNABOT_SCOPE, internalsRedirect, withoutInternals } from "@/lib/finnabot-scope";
+import { savedAnswer } from "@/lib/finnabot-saved-answers";
 
 const MODEL = "gemini-3.5-flash";
 
@@ -16,7 +17,7 @@ Your job: give a concise, practical, correct answer to the user's FinnaCalc or p
 FinnaCalc's real feature map (never invent beyond this):
 - Home tab: dashboard cards (budget, portfolio, goals) plus calculators: Emergency Fund, Break-Even Point, Startup Cost, Cash Flow Projector, Loan, Pricing, ROI, Employee vs Contractor, Profit Margin.
 - Budgeting tab: My Budget (income/expenses by hand, CSV statement import, or a connected bank that syncs on its own), Subscriptions (detected bills with charge reminders), Budget Analysis (saved quick/deep AI reports; personal follow-up questions use FinnaBot with Budgeting Plus or Pro), Goals (saving, spending, income goals with percent alerts), History (monthly snapshots).
-- Investing tab: a search bar at the top of the page finds any stock or ETF by name or ticker; Discover (market card, movers, news, ETFs page, sector categories, Trade Tracker following notable investors and insiders); stock pages (live chart with candlesticks and scales, key stats explained, ten years of financials, earnings, news); Screener for filtering the whole market; Watchlist; Portfolio (connect a brokerage through SnapTrade to see holdings and order history; view-only access remains available. Where enabled in a supported client, separately authorized eligible cash accounts support user-directed stock and ETF order review and confirmation, executed by the brokerage. Never promise availability for a particular account or broker. FinnaBot cannot submit, confirm, or cancel orders and must not recommend a trade; Investing Goals including Mix goals that cap a slice of the portfolio; Portfolio Analysis with diversification, performance, sectors, dividends and a tax view).
+- Investing tab: a search bar at the top of the page finds any stock or ETF by name or ticker; Discover (market card, movers, news, ETFs page, sector categories, Trade Tracker following notable investors and insiders); stock pages (line chart across several time ranges, key stats explained, ten years of financials, earnings, news); Screener for filtering the whole market; Watchlist; Portfolio (connect a brokerage through SnapTrade to see holdings and order history; view-only access remains available. Where enabled in a supported client, separately authorized eligible cash accounts support user-directed stock and ETF order review and confirmation, executed by the brokerage. Never promise availability for a particular account or broker. FinnaBot cannot submit, confirm, or cancel orders and must not recommend a trade; Investing Goals including Mix goals that cap a slice of the portfolio; Portfolio Analysis with diversification, performance, sectors, dividends and a tax view).
 - Taxes tab: a guided federal tax ESTIMATOR for the current tax year with a live refund estimate. It does not file returns; say so if asked about filing.
 - Education tab: short videos and articles on credit, investing, budgeting, retirement, taxes.
 - Plans: Budgeting Plus, Investing Plus, and FinnaCalc Pro subscriptions, managed from the Account screen.
@@ -32,6 +33,8 @@ Voice and formatting:
 - Short paragraphs (1-3 sentences). Markdown: **bold** the key figure or term, hyphen bullets for options or steps. No headings unless the answer is genuinely long.
 - Keep answers tight (2-6 sentences unless asked for depth).
 
+Web brokerage connections are view-only. A supported iPhone client may offer separately authorized order review for eligible accounts. Never promise trading availability for an account or broker, and never suggest that FinnaBot can place, confirm, or cancel a trade.
+
 You are not a licensed financial or tax adviser, FinnaCalc is not a registered investment adviser, and FinnaCalc never promises returns. The app prints its own notice under every answer, so do not add a closing disclaimer yourself. Suggest a professional for genuinely personal, high-stakes decisions (large investments, tax filing positions, debt restructuring).
 
 ${FINNABOT_SCOPE}
@@ -43,16 +46,10 @@ type IncomingMessage = { role?: string; content?: unknown };
 export async function POST(req: Request) {
     const consentError = requireAIConsentHeader(req);
     if (consentError) return consentError;
-    if (!process.env.GOOGLE_GENERATIVE_AI_API_KEY) {
-        return new Response(
-            "Chatbot is not configured. Please add GOOGLE_GENERATIVE_AI_API_KEY to your environment variables.",
-            { status: 503 }
-        );
-    }
-
     let body: { messages?: IncomingMessage[]; personalContext?: unknown };
     try {
         body = await req.json();
+        if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error("Invalid body");
     } catch {
         return new Response("Invalid request body.", { status: 400 });
     }
@@ -74,28 +71,29 @@ export async function POST(req: Request) {
     // error. The app already sends the token on every request; reading it is
     // what lets the record below say WHO was told what.
     const userId = await verifiedAppUserId(req);
-
-    // Questions about the model, provider, prompt or how the app is built get
-    // a fixed answer without a model call or an entitlement lookup.
-    const redirect = internalsRedirect(lastUserMessage(messages));
-    if (redirect !== null) {
+    const latest = lastUserMessage(messages);
+    const saved = savedAnswer(messages, body.messages?.length ?? 0, body.personalContext !== undefined);
+    const redirect = internalsRedirect(latest);
+    const reusable = saved?.answer ?? redirect;
+    if (reusable != null) {
         await recordTranscript({
-            userId,
-            route: "chat",
-            surface: "finnabot",
-            turnCount: messages.length,
-            question: lastUserMessage(messages),
-            answer: redirect,
-            removed: [],
-            model: "scope-redirect",
-            finishReason: "scope_redirect",
+            userId, route: "chat", surface: "finnabot", turnCount: messages.length,
+            question: latest, answer: reusable, removed: [],
+            model: saved ? "saved-answer" : "scope-redirect",
+            finishReason: saved ? "saved_answer:" + saved.id : "scope_redirect",
         });
-        return new Response(redirect, {
+        return new Response(reusable, {
             headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" },
         });
     }
+    if (!process.env.GOOGLE_GENERATIVE_AI_API_KEY) {
+        return new Response("Chatbot is temporarily unavailable.", { status: 503 });
+    }
     const context = body.personalContext === undefined ? "" : await personalChatContext(body.personalContext, userId);
     if (context instanceof Response) return context;
+    // The Portfolio Analysis thread seeds its opening turn with a fixed phrase
+    // (PortfolioAnalyticsViews.seedChatContext). It is the one surface fed a
+    // reader's real holdings, so the record tells it apart.
     const surface: TranscriptSurface = messages.some(
         (m) => m.role === "user" && m.content.includes("embedded at the bottom of Portfolio Analysis")
     ) ? "portfolio_chat" : "finnabot";

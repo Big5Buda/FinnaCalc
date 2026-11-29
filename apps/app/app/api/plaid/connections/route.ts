@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server"
 import { verifiedAppUserId } from "@/lib/supabase-auth"
 import { isPlaidConfigured } from "@/lib/plaid"
-import { paidFeatureError } from "@/lib/paid-feature-access"
+import { plaidFeatureError } from "@/lib/plaid-feature-access"
 import { bankConnectionAllowance, INCLUDED_BANK_CONNECTIONS } from "@/lib/bank-allowance"
 import { loadItems } from "@/lib/plaid-items"
 
@@ -29,7 +29,7 @@ export async function GET(req: NextRequest) {
         return NextResponse.json({ error: "Bank connections aren't configured." }, { status: 503 })
     }
     const userId = await verifiedAppUserId(req)
-    const accessError = await paidFeatureError(userId, "budgeting")
+    const accessError = await plaidFeatureError(userId, "budgeting")
     if (accessError) return accessError
     try {
         const [items, allowance] = await Promise.all([loadItems(userId!), bankConnectionAllowance(userId!)])
