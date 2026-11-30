@@ -3,7 +3,7 @@ import { fundamentalsFor } from "../investing/fundamentals";
 import { symbolProfile } from "../investing/catalog";
 import { symbolAbout } from "../investing/profiles";
 
-type Quote = { price: number; change: number | null; changePct: number | null; asOf: string | null; isStale: boolean; name: string | null };
+type Quote = { price: number | null; change: number | null; changePct: number | null; asOf: string | null; isStale: boolean; name: string | null };
 
 export async function stockResponse(symbol: string, quoteSrc: Quote,
     info: { name: string; exchange: string; status?: string } | null,
@@ -17,7 +17,7 @@ export async function stockResponse(symbol: string, quoteSrc: Quote,
 
     const quote = {
         "01. symbol": symbol,
-        "05. price": String(quoteSrc.price),
+        "05. price": quoteSrc.price === null ? "N/A" : String(quoteSrc.price),
         // This block keeps the legacy string shape the app decodes, where
         // "0"/"N/A" already mean "not known" (see MarketCapitalization
         // below). A null move stays on that convention rather than

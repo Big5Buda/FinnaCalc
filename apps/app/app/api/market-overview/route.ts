@@ -36,18 +36,24 @@ export async function GET(request: NextRequest) {
     const sectors = sectorID ? SECTORS.filter(sector => sector.id === sectorID) : SECTORS
     if (!sectors.length) return NextResponse.json({ error: "Unknown sector." }, { status: 400 })
     const instruments = sectors.flatMap(sector => sector.stocks.map(stock => ({ ...stock, sector })))
+    const constituents = sectorID ? instruments.map(({ symbol, name, sector }) =>
+        ({ symbol, name, sector: sector.name, logo: "", price: null })) : undefined
+    if (constituents && request.nextUrl.searchParams.get("metadataOnly") === "1") {
+        return NextResponse.json({ stocks: [], gainers: [], losers: [], mostActive: [], sectorSummary: [], timestamp: 0, constituents })
+    }
     try {
         const symbols = [...new Set(instruments.map(stock => stock.symbol))]
         // Keep Discover cache-only. A sector uses the inexpensive display price
         // budget for cold members and reserves observed quotes for rankings.
         const display = sectorID ? await fetchDisplayQuotes(symbols) : null
         const { quotes } = display ?? await fetchQuotes(symbols, "none")
-        const constituents = sectorID ? instruments.map(({ symbol, name, sector }) => {
-            const quote = quotes.get(symbol)
-            return { symbol, name, sector: sector.name, logo: "",
-                price: quote && !quote.isStale && Number.isFinite(quote.price) && quote.price > 0
-                    ? quote.price : display?.prices.get(symbol)?.price ?? null }
-        }) : undefined
+        const priced = constituents?.map(member => {
+            const quote = quotes.get(member.symbol)
+            const displayPrice = display?.prices.get(member.symbol)
+            const price = quote && !quote.isStale && Number.isFinite(quote.price) && quote.price > 0 ? quote.price
+                : displayPrice && displayPrice.expiresAt > Date.now() / 1000 ? displayPrice.price : null
+            return { ...member, price }
+        })
         const observed: number[] = []
         const bases = new Set<string>()
         const stocks: StockQuote[] = instruments.flatMap(({ symbol, name, sector }) => {
@@ -77,7 +83,7 @@ export async function GET(request: NextRequest) {
             const avgChange = rows.reduce((sum, row) => sum + row.changesPercentage, 0) / rows.length
             return [{ id: sector.id, name: sector.name, color: sector.color, avgChange: Number(avgChange.toFixed(2)), stockCount: rows.length }]
         })
-        return NextResponse.json({ stocks, gainers, losers, mostActive, sectorSummary, timestamp: earliest, ...(constituents ? { constituents } : {}) },
+        return NextResponse.json({ stocks, gainers, losers, mostActive, sectorSummary, timestamp: earliest, ...(priced ? { constituents: priced } : {}) },
             { headers: { "Cache-Control": "no-store" } })
     } catch (error) { return marketError(error, "Market overview data is unavailable.") }
 }

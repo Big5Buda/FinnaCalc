@@ -75,6 +75,8 @@ export function finazonQuoteTTL(now: number): number {
     return parts.weekday !== "Sat" && parts.weekday !== "Sun" && minutes >= 240 && minutes < 1200 ? 60 : 600
 }
 
+export const displayPriceRetention = 6 * 60 * 60
+export const displayHistoryRetention = 48 * 60 * 60
 export type DisplayPriceReading = { price: number; fetchedAt: number; expiresAt: number }
 
 export type HistoryReading = { series: MarketBar[]; fetchedAt: number; expiresAt: number }
@@ -143,10 +145,13 @@ export class FinazonMarket implements EquityMarketData {
         if (!key) throw new MarketUnavailable("configuration")
         const params = new URLSearchParams(parameters)
         return this.acquisition.getAcquired(endpoint, params, ttl, async () => {
-            const response = await this.request(base + endpoint + "?" + params, {
-                headers: { Authorization: "apikey " + key, Accept: "application/json" },
-                cache: "no-store", redirect: "error", signal: AbortSignal.timeout(6500),
-            })
+            let response: Response
+            try {
+                response = await this.request(base + endpoint + "?" + params, {
+                    headers: { Authorization: "apikey " + key, Accept: "application/json" },
+                    cache: "no-store", redirect: "error", signal: AbortSignal.timeout(6500),
+                })
+            } catch { throw new MarketUnavailable("upstream") }
             if (!response.ok) {
                 console.warn(`[market] Upstream ${endpoint} returned HTTP ${response.status}.`)
                 if (response.status === 429) {
@@ -158,7 +163,7 @@ export class FinazonMarket implements EquityMarketData {
                 }
                 throw new MarketUnavailable("upstream")
             }
-            const data: unknown = await response.json()
+            const data: unknown = await response.json().catch(() => { throw new MarketUnavailable("upstream") })
             if (!data || typeof data !== "object") throw new MarketUnavailable("upstream")
             return { value: { data }, negative: Array.isArray(object(data).data) && (object(data).data as unknown[]).length === 0 }
         })
@@ -193,7 +198,8 @@ export class FinazonMarket implements EquityMarketData {
         const price = positive(object(value?.data).p)
         const now = this.clock() / 1000
         if (price === null || !value?.fetchedAt || !value.expiresAt
-            || value.fetchedAt > now + 5 || value.expiresAt <= now) return null
+            || value.fetchedAt > now + 5 || value.expiresAt <= value.fetchedAt
+            || value.fetchedAt + displayPriceRetention <= now) return null
         return { price, fetchedAt: value.fetchedAt, expiresAt: value.expiresAt }
     }
 
@@ -212,8 +218,13 @@ export class FinazonMarket implements EquityMarketData {
     private parseReading(value: Acquired | null, basis: QuoteReading["basis"]): QuoteReading | null {
         if (!value) return null
         const now = this.clock()
-        const observation = basis === "snapshot" ? finazonObservation(value.data, now) : minuteObservation(value.data, now)
-        return observation ? { observation, basis, fetchedAt: value.fetchedAt ?? 0, expiresAt: value.expiresAt ?? 0 } : null
+        try {
+            const observation = basis === "snapshot" ? finazonObservation(value.data, now) : minuteObservation(value.data, now)
+            return observation ? { observation, basis, fetchedAt: value.fetchedAt ?? 0, expiresAt: value.expiresAt ?? 0 } : null
+        } catch (error) {
+            if (!(error instanceof MarketUnavailable)) throw error
+            return null
+        }
     }
 
     async catalogPage(page: number): Promise<MarketListing[]> {
@@ -228,9 +239,14 @@ export class FinazonMarket implements EquityMarketData {
             adjust: adjustment === "all" ? "all" : "splits", page_size: String(rows), page: String(page) }
     }
 
-    // Daily ranges, Watchlist sparklines and holdings returns share one
-    // sufficiently broad read per adjustment instead of competing for bursts.
-    private dailyWindow(ticker: string, timeframe: BarTimeframe, start: number, adjustment: BarAdjustment) {
+    // Daily ranges share a rolling year, including Watchlist sparklines and
+    // portfolio returns. The default day chart shares a recent 5-minute
+    // acquisition across midnight and trims to an exchange session locally.
+    private canonicalHistory(ticker: string, timeframe: BarTimeframe, start: number, adjustment: BarAdjustment) {
+        if (timeframe === "5Min" && this.clock() - start <= 7.01 * day) {
+            return { ticker: finazonTicker(ticker), interval: "5m", order: "desc", prepost: "true",
+                adjust: adjustment === "all" ? "all" : "splits", page_size: "1000", page: "0" }
+        }
         if (timeframe !== "1Day" || this.clock() - start > 371 * day) return null
         return { ticker: finazonTicker(ticker), interval: "1d", order: "desc", prepost: "false",
             adjust: adjustment === "all" ? "all" : "splits", page_size: "400", page: "0" }
@@ -239,24 +255,33 @@ export class FinazonMarket implements EquityMarketData {
     private historyTTL(timeframe: BarTimeframe) {
         const active = finazonQuoteTTL(this.clock()) === 60
         if (timeframe === "1Day" || timeframe === "1Week") return active ? 1800 : 21600
-        return active ? 180 : 1800
+        return active ? 300 : 1800
     }
 
     async cachedDaily(tickers: string[], start: Date, rows: number): Promise<(MarketBar[] | null)[]> {
-        return (await this.cachedHistory(tickers, "1Day", start, rows, "split")).map(reading => reading?.series ?? null)
+        return (await this.cachedHistory(tickers, "1Day", start, rows, "split")).map(reading =>
+            reading && reading.expiresAt > this.clock() / 1000 ? reading.series : null)
     }
 
     async cachedHistory(tickers: string[], timeframe: BarTimeframe, start: Date, rows: number,
         adjustment: BarAdjustment): Promise<(HistoryReading | null)[]> {
         if (!this.configured) throw new MarketUnavailable("configuration")
-        if (rows > 1000) return tickers.map(() => null)
-        const entries = await this.acquisition.read("time_series", tickers.map(ticker =>
-            new URLSearchParams(this.dailyWindow(ticker, timeframe, start.getTime(), adjustment)
-                ?? this.historyParams(ticker, timeframe, start.getTime(), rows, adjustment, 0))))
+        const from = start.getTime()
+        const canonical = tickers.map(ticker => this.canonicalHistory(ticker, timeframe, from, adjustment))
+        if (rows > 1000 && !canonical.every(Boolean)) return tickers.map(() => null)
+        const entries = await this.acquisition.read("time_series", tickers.map((ticker, index) =>
+            new URLSearchParams(canonical[index] ?? this.historyParams(ticker, timeframe, from, rows, adjustment, 0))))
         const now = this.clock()
-        return entries.map(entry => entry && (entry.expiresAt ?? 0) > now / 1000
-            ? { series: finazonBars(entry.data, now).filter(bar => Date.parse(bar.t) >= start.getTime()).slice(0, rows),
-                fetchedAt: entry.fetchedAt ?? 0, expiresAt: entry.expiresAt! } : null)
+        return entries.map(entry => {
+            if (!entry?.fetchedAt || !entry.expiresAt || entry.expiresAt <= entry.fetchedAt) return null
+            try {
+                return { series: finazonBars(entry.data, now).filter(bar => Date.parse(bar.t) >= from).slice(0, rows),
+                    fetchedAt: entry.fetchedAt, expiresAt: entry.expiresAt }
+            } catch (error) {
+                if (!(error instanceof MarketUnavailable)) throw error
+                return null
+            }
+        })
     }
 
     async candles(raw: string, timeframe: BarTimeframe, start: Date, rows: number, adjustment: BarAdjustment) {
@@ -272,7 +297,7 @@ export class FinazonMarket implements EquityMarketData {
             || !Number.isSafeInteger(rows) || rows < 1 || rows > 10_000) throw new MarketUnavailable("unsupported")
         // Round the upstream window down to a whole UTC day. Apply the exact
         // caller cutoff locally and preserve the oldest acquisition in a paged result.
-        const canonical = this.dailyWindow(ticker, timeframe, from, adjustment)
+        const canonical = this.canonicalHistory(ticker, timeframe, from, adjustment)
         if (canonical) {
             const value = await this.acquire("time_series", canonical, this.historyTTL(timeframe))
             return { series: finazonBars(value.data, now).filter(bar => Date.parse(bar.t) >= from).slice(0, rows),

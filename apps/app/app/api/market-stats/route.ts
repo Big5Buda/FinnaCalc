@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server"
 import { fetchDisplayQuotes, fetchQuotes } from "@/lib/quotes"
+import { displayPriceRetention } from "@/lib/market-provider/finazon"
 import { marketError, marketSymbolsParameter } from "@/lib/market-provider/route-response"
 
 export const dynamic = "force-dynamic"
@@ -24,8 +25,10 @@ export async function GET(request: NextRequest) {
                 if (price && display) {
                     const name = display.listings.get(symbol)?.name ?? display.knownNames[symbol] ?? null
                     stats.push({ symbol, price: price.price, change: null, changePct: null, name: params.get("names") === "0" ? null : name })
+                    const stale = price.expiresAt <= Date.now() / 1000
                     metadataBySymbol[symbol] = { source: "Finazon price", asOf: null,
-                        fetchedAt: price.fetchedAt, expiresAt: price.expiresAt, status: "ok", currency: "USD",
+                        fetchedAt: price.fetchedAt, expiresAt: price.expiresAt, status: stale ? "stale" : "ok", currency: "USD",
+                        ...(stale ? { staleUntil: price.fetchedAt + displayPriceRetention } : {}),
                         price: price.price, change: null, changePct: null }
                     continue
                 }

@@ -34,7 +34,7 @@
  * rule as everywhere else here: we would rather leave a gap than invent.
  */
 
-import { SECTOR_UNIVERSE, symbolProfile } from "./catalog"
+import { CURATED_ETFS, SECTOR_UNIVERSE, symbolProfile } from "./catalog"
 
 /** A day. The SEC file changes when companies list or rename, not hourly. */
 const REVALIDATE = 86400
@@ -52,6 +52,7 @@ const SEC_HEADERS = { "User-Agent": "FinnaCalc (support@finnacalc.com)" }
  * for them. Ordered roughly by how often someone actually holds one.
  */
 const FUND_NAMES: Record<string, string> = {
+    ...Object.fromEntries(CURATED_ETFS.map(({ symbol, name }) => [symbol, name])),
     VOO: "Vanguard S&P 500 ETF",
     VTI: "Vanguard Total Stock Market ETF",
     VT: "Vanguard Total World Stock ETF",

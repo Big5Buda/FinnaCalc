@@ -1,4 +1,5 @@
-import { MarketUnavailable } from "./market-provider/acquisition"
+import { createHash } from "node:crypto"
+import { marketQuota, MarketUnavailable } from "./market-provider/acquisition"
 import { admittedEquities, isCryptoSymbol, productionMarket, quoteReadings, readingIsCurrent } from "./market-provider/production"
 import type { QuoteReading } from "./market-provider/finazon"
 import type { MarketListing } from "./market-provider/contracts"
@@ -58,15 +59,27 @@ export async function fetchDisplayQuotes(symbols: string[]) {
         const reading = cached[index]
         return reading ? [[symbol, reading] as const] : []
     }))
-    const cold = missing.filter(symbol => !prices.has(symbol))
-    // The shared database arbitrates concurrent sessions and enforces eight
-    // vendor price claims per rolling minute. Each request is single-ticker.
-    await Promise.all(cold.slice(0, 8).map(async symbol => {
+    const now = Date.now() / 1000
+    const cold = missing.filter(symbol => !prices.has(symbol)).sort()
+    const expired = missing.filter(symbol => (prices.get(symbol)?.expiresAt ?? Infinity) <= now).sort()
+    // Give new symbols priority and rotate through a stable request instead of
+    // trying the same alphabetical prefix when the provider is at capacity.
+    const { rpm, total } = marketQuota("price")
+    const foreground = Math.min(rpm, total, 24)
+    const candidates = [cold, expired].flatMap(keys => {
+        if (!keys.length) return []
+        const hash = createHash("sha256").update(keys.join(",")).digest().readUInt32BE(0)
+        const start = (Math.floor(now / 60) * foreground + hash) % keys.length
+        return [...keys.slice(start), ...keys.slice(0, start)]
+    })
+    // The database arbitrates the rolling budget across sessions. Leave a
+    // per-request ceiling below the acquisition layer’s in-flight limit.
+    await Promise.all(candidates.slice(0, foreground).map(async symbol => {
         try {
             const reading = await market.displayPrice(symbol)
-            if (reading) prices.set(symbol, reading)
+            if (reading && reading.fetchedAt >= (prices.get(symbol)?.fetchedAt ?? 0)) prices.set(symbol, reading)
         } catch (error) {
-            if (!(error instanceof MarketUnavailable) || error.reason === "configuration") throw error
+            if (!(error instanceof MarketUnavailable)) throw error
         }
     }))
     return { quotes, admitted, prices, listings, knownNames }

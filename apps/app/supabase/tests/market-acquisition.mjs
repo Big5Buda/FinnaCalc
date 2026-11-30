@@ -49,6 +49,14 @@ try {
         index % 2 ? "tickers" : "price", "cold-" + index, randomUUID(), index % 2 ? 16 : 8, 20)))
     assert.equal(large.filter(item => item.status === "claimed").length, 20)
     assert.equal(large.filter(item => item.status === "limited").length, 480)
+    await db.exec("reset role; update market_endpoint_budget set calls='{}', cooldown_until=null; set role service_role;")
+    assert.equal((await claim("price", "over-price", randomUUID(), 51, 87)).status, "denied")
+    assert.equal((await claim("time_series", "over-series", randomUUID(), 21, 87)).status, "denied")
+    assert.equal((await claim("price", "over-total", randomUUID(), 50, 88)).status, "denied")
+    const upgraded = await Promise.all(Array.from({ length: 80 }, (_, index) =>
+        claim(index < 55 ? "price" : "time_series", "opt-in-" + index, randomUUID(), index < 55 ? 50 : 20, 65)))
+    assert.equal(upgraded.filter(item => item.status === "claimed").length, 65)
+    assert.equal(upgraded.slice(0, 55).filter(item => item.status === "claimed").length, 50)
     const fixture = [{ symbol: "VOO", name: "Vanguard S&P 500 ETF", exchange: "ARCX", assetType: "ETF" }]
     await db.query("select market_reference_ingest($1,$2)", [JSON.stringify(fixture), 3600])
     const exact = await db.query("select market_reference($1,$2) as value", [["VOO", "JUNK"], null])

@@ -31,10 +31,10 @@ declare
     total public.market_endpoint_budget;
     cached public.market_acquisition_cache;
 begin
-    ceiling := case p_endpoint when 'price' then 8 when 'ticker_snapshot' then 1
-        when 'time_series' then 4 when 'tickers' then 16 else 0 end;
+    ceiling := case p_endpoint when 'price' then 50 when 'ticker_snapshot' then 1
+        when 'time_series' then 20 when 'tickers' then 16 else 0 end;
     if ceiling = 0 or p_limit is null or p_limit < 1 or p_limit > ceiling
-       or p_total_limit is null or p_total_limit < 1 or p_total_limit > 29
+       or p_total_limit is null or p_total_limit < 1 or p_total_limit > 87
        or p_lease is null or p_key is null or p_key !~ '^[0-9a-f]{64}$' then return '{"status":"denied"}'; end if;
     insert into public.market_endpoint_budget(endpoint) values ('finazon-total') on conflict do nothing;
     select * into total from public.market_endpoint_budget where endpoint = 'finazon-total' for update;

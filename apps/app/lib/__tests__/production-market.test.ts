@@ -16,7 +16,8 @@ import { GET as search } from "../../app/api/stock-search/route"
 import { GET as stock } from "../../app/api/stock/route"
 import { GET as movers } from "../../app/api/top-movers/route"
 import { GET as warm } from "../../app/api/cron/warm-market/route"
-import { minuteObservation } from "../market-provider/finazon"
+import { displayHistoryRetention, displayPriceRetention, minuteObservation } from "../market-provider/finazon"
+import { marketQuota } from "../market-provider/acquisition"
 import { SECTOR_UNIVERSE } from "../investing/catalog"
 
 const now = Date.parse("2026-11-17T14:40:00Z")
@@ -50,6 +51,8 @@ function seedSnapshot(symbol: string) {
 }
 const sends: URL[] = []
 let denyDatabase = false
+const limited = new Set<string>()
+const timeouts = new Set<string>()
 function request(path: string, headers: Record<string, string> = {}) {
     return new NextRequest("https://app.fixture.test" + path, { headers })
 }
@@ -78,8 +81,11 @@ beforeAll(() => {
                 return Response.json(Object.fromEntries(data.p_keys.flatMap((key: string) => cache.has(key) ? [[key, cache.get(key)]] : [])))
             }
             if (action === "market_acquire") {
-                return Response.json(cache.has(data.p_key)
-                    ? { status: "hit", value: cache.get(data.p_key) } : { status: "claimed" })
+                const value = cache.get(data.p_key) as { expiresAt: number } | undefined
+                const fresh = value && value.expiresAt > Date.now() / 1000
+                return Response.json(fresh ? { status: "hit", value }
+                    : limited.has(data.p_endpoint) ? { status: value ? "stale" : "limited", value }
+                    : { status: "claimed", value })
             }
             if (action === "market_finish") {
                 if (data.p_value) cache.set(data.p_key, data.p_value)
@@ -89,6 +95,7 @@ beforeAll(() => {
         }
         if (url.hostname === "api.finazon.io") {
             sends.push(url)
+            if (timeouts.has(url.searchParams.get("ticker") ?? "")) throw new TypeError("Fixture upstream timeout")
             if (url.pathname.endsWith("time_series")) {
                 return Response.json(url.searchParams.get("interval") === "1m" ? minute : daily)
             }
@@ -292,5 +299,87 @@ describe("production market route composition", () => {
         expect(minuteObservation(minute, now)?.previousClose).toBe(100)
         expect(minuteObservation({ data: minute.data.slice(1) }, now)?.previousClose).toBeNull()
         expect(minuteObservation({ data: [ohlc(date("2026-11-16T17:59:00Z"), 110), ...minute.data.slice(1)] }, now)?.previousClose).toBeNull()
+    })
+
+    test("renders catalog metadata under an outage and prices IWM without the temporary directory", async () => {
+        const before = sends.length
+        denyDatabase = true
+        try {
+            const sector = SECTOR_UNIVERSE[0]
+            const body = await (await overview(request(`/api/market-overview?metadataOnly=1&sector=${sector.id}`))).json()
+            expect(body.constituents).toHaveLength(sector.stocks.length)
+            expect(body.constituents.every((row: { price: number | null }) => row.price === null)).toBe(true)
+            expect(sends).toHaveLength(before)
+        } finally { denyDatabase = false }
+
+        const profile = await (await stock(request("/api/stock?profile=1&symbol=IWM"))).json()
+        expect(profile).toMatchObject({ quote: { "01. symbol": "IWM", "05. price": "N/A" } })
+        expect(sends).toHaveLength(before)
+        const body = await (await history(request("/api/history-batch?range=1M&symbols=IWM,FICTITIOUS"))).json()
+        expect(body.results.IWM).toMatchObject({ complete: true, source: "Finazon" })
+        expect(body.unavailable.FICTITIOUS.status).toBe("unsupported")
+        expect(sends.slice(before).map(url => url.searchParams.get("ticker"))).toEqual(["IWM"])
+    })
+
+    test("partially serves Watchlist prices and bounds stale data to display requests", async () => {
+        const cachedAt = now / 1000 - 1850
+        const key = cacheKey("price", new URLSearchParams({ ticker: "IWM" }))
+        cache.set(key, { data: { p: 111 }, fetchedAt: cachedAt, expiresAt: cachedAt + 1800 })
+        limited.add("price")
+        try {
+            const body = await (await stats(request(`/api/market-stats?schemaVersion=1&displayPrices=1&symbols=IWM,GLD,${ticker}`))).json()
+            expect(body.stats).toEqual(expect.arrayContaining([expect.objectContaining({ symbol: "IWM", price: 111, changePct: null }),
+                expect.objectContaining({ symbol: ticker, price: 105 })]))
+            expect(body.metadataBySymbol.IWM).toMatchObject({ status: "stale", source: "Finazon price", asOf: null,
+                fetchedAt: cachedAt, expiresAt: cachedAt + 1800, staleUntil: cachedAt + displayPriceRetention })
+            expect(body.unavailable.GLD.status).toBe("unavailable")
+            const strict = await (await stats(request("/api/market-stats?schemaVersion=1&symbols=IWM"))).json()
+            expect(strict.metadataBySymbol.IWM?.source).not.toBe("Finazon price")
+            vi.setSystemTime((cachedAt + displayPriceRetention) * 1000)
+            const expired = await (await stats(request("/api/market-stats?schemaVersion=1&displayPrices=1&symbols=IWM"))).json()
+            expect(expired.stats).toEqual([])
+        } finally {
+            vi.setSystemTime(now)
+            limited.delete("price")
+            cache.delete(key)
+        }
+    })
+
+    test("keeps cached charts if another symbol times out and splits stale display from analytics", async () => {
+        const canonical = new URLSearchParams({ ticker: "IWM", interval: "1d", order: "desc", prepost: "false",
+            adjust: "splits", page_size: "400", page: "0" })
+        const key = cacheKey("time_series", canonical)
+        const fresh = cache.get(key)
+        const fetchedAt = now / 1000 - 3600
+        cache.set(key, { data: daily, fetchedAt, expiresAt: fetchedAt + 1800 })
+        timeouts.add("GLD")
+        limited.add("time_series")
+        try {
+            const strict = await (await history(request("/api/history-batch?range=1M&symbols=VOO,IWM,GLD"))).json()
+            expect(strict.results.VOO.points).toHaveLength(2)
+            expect(strict.unavailable.IWM.status).toBe("unavailable")
+            limited.delete("time_series")
+            const display = await (await history(request("/api/history-batch?range=1Y&displayHistory=1&symbols=VOO,IWM,GLD"))).json()
+            expect(display.results.VOO.points).toHaveLength(2)
+            expect(display.results.IWM.points).toHaveLength(2)
+            expect(display.unavailable.GLD.status).toBe("unavailable")
+            cache.set(key, { data: daily, fetchedAt, expiresAt: fetchedAt + 1800 })
+            limited.add("time_series")
+            const stale = await (await history(request("/api/history-batch?range=1M&displayHistory=1&symbols=IWM"))).json()
+            expect(stale.results.IWM).toMatchObject({ expiresAt: fetchedAt + 1800, staleUntil: fetchedAt + displayHistoryRetention })
+        } finally {
+            timeouts.delete("GLD")
+            limited.delete("time_series")
+            cache.set(key, fresh)
+        }
+    })
+
+    test("keeps default quotas, clamps explicit opt-ins and retains a separate global limit", () => {
+        expect(marketQuota("price", {})).toEqual({ rpm: 8, total: 24 })
+        expect(marketQuota("time_series", {})).toEqual({ rpm: 4, total: 24 })
+        expect(marketQuota("price", { FINAZON_RPM_PRICE: "50" })).toEqual({ rpm: 50, total: 24 })
+        expect(marketQuota("time_series", { FINAZON_RPM_TIME_SERIES: "200", FINAZON_RPM_TOTAL: "87" })).toEqual({ rpm: 20, total: 87 })
+        expect(marketQuota("price", { FINAZON_RPM_PRICE: "999", FINAZON_RPM_TOTAL: "100" })).toEqual({ rpm: 50, total: 87 })
+        expect(marketQuota("price", { FINAZON_RPM_PRICE: "0", FINAZON_RPM_TOTAL: "-1" })).toEqual({ rpm: 0, total: 24 })
     })
 })

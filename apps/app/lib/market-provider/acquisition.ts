@@ -1,7 +1,9 @@
 import { createHash, randomUUID } from "node:crypto"
 import { createClient } from "@supabase/supabase-js"
 
-const ceilings = { price: 8, ticker_snapshot: 1, time_series: 4, tickers: 16 } as const
+const defaults = { price: 8, ticker_snapshot: 1, time_series: 4, tickers: 16 } as const
+const ceilings = { price: 50, ticker_snapshot: 1, time_series: 20, tickers: 16 } as const
+const totalCeiling = Object.values(ceilings).reduce<number>((sum, value) => sum + value, 0)
 export type Endpoint = keyof typeof ceilings
 export type Acquired = { data: unknown; fetchedAt?: number; expiresAt?: number }
 type Value = Acquired
@@ -18,6 +20,13 @@ export class MarketUnavailable extends Error {
 function integer(value: string | undefined, fallback: number, maximum: number): number {
     if (value === undefined || !/^\d+$/.test(value)) return fallback
     return Math.min(maximum, Number(value))
+}
+
+export function marketQuota(endpoint: Endpoint, env: Readonly<Record<string, string | undefined>> = process.env) {
+    return {
+        rpm: integer(env["FINAZON_RPM_" + endpoint.toUpperCase()], defaults[endpoint], ceilings[endpoint]),
+        total: integer(env.FINAZON_RPM_TOTAL, 24, totalCeiling),
+    }
 }
 
 export function marketDatabase(): RPC | null {
@@ -71,8 +80,7 @@ export class MarketAcquisition {
         const rpc = this.rpc
         if (!rpc) throw new MarketUnavailable("configuration")
         const maxRetention = integer(this.env.FINAZON_CACHE_RETENTION_SECONDS, 129600, 172800)
-        const rpm = integer(this.env["FINAZON_RPM_" + endpoint.toUpperCase()], ceilings[endpoint], ceilings[endpoint])
-        const total = integer(this.env.FINAZON_RPM_TOTAL, 24, 29)
+        const { rpm, total } = marketQuota(endpoint, this.env)
         if (rpm === 0 || total === 0) throw new MarketUnavailable("configuration")
         const base = { p_endpoint: endpoint, p_key: key, p_lease: randomUUID() }
         let claim = await rpc("market_acquire", { ...base, p_limit: rpm, p_total_limit: total }) as Claim

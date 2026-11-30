@@ -2,7 +2,8 @@ import { NextRequest, NextResponse } from "next/server"
 import { candleRequest, candleResponse } from "@/lib/market-provider/candle-response"
 import { admittedEquities, productionMarket } from "@/lib/market-provider/production"
 import { marketError, marketSymbolsParameter } from "@/lib/market-provider/route-response"
-import { MarketUnavailable } from "@/lib/market-provider/acquisition"
+import { displayHistoryRetention } from "@/lib/market-provider/finazon"
+import { marketQuota, MarketUnavailable } from "@/lib/market-provider/acquisition"
 
 export const dynamic = "force-dynamic"
 export const maxDuration = 30
@@ -18,15 +19,21 @@ export async function GET(request: NextRequest) {
         const { timeframe, start, rows, adjustment, served } = candleRequest(params)
         const market = productionMarket()
         const history = await market.cachedHistory(admitted, timeframe, start, rows, adjustment)
-        const missing = admitted.filter((_, index) => !history[index]).sort()
-        if (missing.length) {
-            const startIndex = Math.floor(Date.now() / 60_000) % missing.length
-            const foreground = [...missing.slice(startIndex), ...missing.slice(0, startIndex)].slice(0, 3)
+        const now = Date.now() / 1000
+        const display = params.get("displayHistory") === "1"
+        const missing = admitted.filter((_, index) => (history[index]?.expiresAt ?? 0) <= now).sort()
+        const { rpm, total } = marketQuota("time_series")
+        const perBatch = Math.min(Math.max(1, rpm - 1), total, 12)
+        if (missing.length && rpm > 0 && perBatch > 0) {
+            const startIndex = Math.floor(now / 60) * perBatch % missing.length
+            const foreground = [...missing.slice(startIndex), ...missing.slice(0, startIndex)].slice(0, perBatch)
             await Promise.all(foreground.map(async symbol => {
                 try {
-                    history[admitted.indexOf(symbol)] = await market.history(symbol, timeframe, start, rows, adjustment)
+                    const index = admitted.indexOf(symbol)
+                    const updated = await market.history(symbol, timeframe, start, rows, adjustment)
+                    if (updated.series.length >= 2 || !history[index]) history[index] = updated
                 } catch (error) {
-                    if (!(error instanceof MarketUnavailable) || error.reason === "configuration") throw error
+                    if (!(error instanceof MarketUnavailable)) throw error
                 }
             }))
         }
@@ -35,13 +42,20 @@ export async function GET(request: NextRequest) {
         for (const symbol of wanted.symbols) {
             const index = admitted.indexOf(symbol)
             const row = index < 0 ? null : history[index]
-            if (!row || row.expiresAt <= Date.now() / 1000) {
+            const fresh = !!row && row.expiresAt > Date.now() / 1000
+            const staleUntil = row ? row.fetchedAt + displayHistoryRetention : 0
+            if (!row || (!fresh && (!display || staleUntil <= Date.now() / 1000))) {
                 unavailable[symbol] = index < 0 ? { status: "unsupported", reason: "outside-equity-reference" }
                     : { status: "unavailable", reason: "history-not-current" }
                 continue
             }
             const body = candleResponse(symbol, served, start, row.series, false, timeframe)
+            if (body.points.length < 2) {
+                unavailable[symbol] = { status: "unavailable", reason: "history-insufficient" }
+                continue
+            }
             results[symbol] = { ...body, complete: true, source: "Finazon",
+                ...(fresh ? {} : { staleUntil }),
                 fetchedAt: row.fetchedAt, expiresAt: row.expiresAt, asOf: body.points.at(-1)?.t ?? null }
         }
         return NextResponse.json({ schemaVersion: 1, requested: wanted.symbols, results, unavailable },

@@ -5,7 +5,7 @@ import { previousWeekday, type BarAdjustment, type BarTimeframe, type MarketBar 
 // How many rows to ask for is NOT a property of the range: it depends on the
 // bar size, which the candlestick view overrides per request. See rowsFor.
 const RANGES: Record<string, { timeframe: BarTimeframe; days: number }> = {
-    "1D": { timeframe: "5Min", days: 4 },
+    "1D": { timeframe: "5Min", days: 7 },
     "1W": { timeframe: "30Min", days: 9 },
     "1M": { timeframe: "1Day", days: 32 },
     "1Y": { timeframe: "1Day", days: 370 },
