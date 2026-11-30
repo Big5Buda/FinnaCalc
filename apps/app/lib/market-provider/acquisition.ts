@@ -29,6 +29,14 @@ export function marketQuota(endpoint: Endpoint, env: Readonly<Record<string, str
     }
 }
 
+export type HistoryDemand = "interactive" | "analysis" | "supporting"
+const demandRank = { interactive: 2, analysis: 1, supporting: 0 } as const
+
+export function historyQuota(demand: HistoryDemand, rpm: number): number {
+    if (demand === "interactive" || rpm === 0) return rpm
+    return Math.max(1, rpm - (demand === "supporting" ? 2 : 1))
+}
+
 export function marketDatabase(): RPC | null {
     const url = process.env.NEXT_PUBLIC_SUPABASE_URL
     const key = process.env.SUPABASE_SERVICE_ROLE_KEY
@@ -42,7 +50,7 @@ export function marketDatabase(): RPC | null {
 }
 
 export class MarketAcquisition {
-    private readonly pending = new Map<string, Promise<Value>>()
+    private readonly pending = new Map<string, { task: Promise<Value>; demand: HistoryDemand }>()
 
     constructor(private readonly rpc: RPC | null = marketDatabase(), private readonly env: Readonly<Record<string, string | undefined>> = process.env) {}
 
@@ -65,28 +73,40 @@ export class MarketAcquisition {
         return (await this.getAcquired(endpoint, params, freshSeconds, load)).data
     }
 
-    async getAcquired(endpoint: Endpoint, params: URLSearchParams, freshSeconds: number, load: () => Promise<Load>): Promise<Acquired> {
+    async getAcquired(endpoint: Endpoint, params: URLSearchParams, freshSeconds: number, load: () => Promise<Load>,
+        demand: HistoryDemand = "interactive"): Promise<Acquired> {
         const key = this.key(endpoint, params)
         const pending = this.pending.get(key)
-        if (pending) return pending
+        if (pending) {
+            try { return await pending.task }
+            catch (error) {
+                if (endpoint !== "time_series" || demandRank[demand] <= demandRank[pending.demand]
+                    || !(error instanceof MarketUnavailable) || error.reason !== "capacity" || error.cooldown > 0) throw error
+                return this.getAcquired(endpoint, params, freshSeconds, load, demand)
+            }
+        }
         if (this.pending.size >= 32) throw new MarketUnavailable("capacity")
-        const task = this.acquire(endpoint, key, freshSeconds, load)
-        this.pending.set(key, task)
+        const task = this.acquire(endpoint, key, freshSeconds, load, demand)
+        const entry = { task, demand }
+        this.pending.set(key, entry)
         try { return await task }
-        finally { this.pending.delete(key) }
+        finally { if (this.pending.get(key) === entry) this.pending.delete(key) }
     }
 
-    private async acquire(endpoint: Endpoint, key: string, fresh: number, load: () => Promise<Load>) {
+    private async acquire(endpoint: Endpoint, key: string, fresh: number, load: () => Promise<Load>, demand: HistoryDemand) {
         const rpc = this.rpc
         if (!rpc) throw new MarketUnavailable("configuration")
         const maxRetention = integer(this.env.FINAZON_CACHE_RETENTION_SECONDS, 129600, 172800)
         const { rpm, total } = marketQuota(endpoint, this.env)
         if (rpm === 0 || total === 0) throw new MarketUnavailable("configuration")
         const base = { p_endpoint: endpoint, p_key: key, p_lease: randomUUID() }
-        let claim = await rpc("market_acquire", { ...base, p_limit: rpm, p_total_limit: total }) as Claim
-        if (claim.status === "busy") {
-            await new Promise(resolve => setTimeout(resolve, 300))
-            claim = await rpc("market_acquire", { ...base, p_limit: rpm, p_total_limit: total }) as Claim
+        const limit = endpoint === "time_series" ? historyQuota(demand, rpm) : rpm
+        const args = { ...base, p_limit: limit, p_total_limit: total }
+        let claim = await rpc("market_acquire", args) as Claim
+        for (const delay of [250, 500, 1000]) {
+            if (claim.status !== "busy") break
+            await new Promise(resolve => setTimeout(resolve, delay))
+            claim = await rpc("market_acquire", args) as Claim
         }
         if ((claim.status === "hit" || claim.status === "stale") && claim.value) return claim.value
         if (claim.status !== "claimed") throw new MarketUnavailable("capacity")

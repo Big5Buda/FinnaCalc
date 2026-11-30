@@ -11,9 +11,7 @@ export async function stockResponse(symbol: string, quoteSrc: Quote,
     // After the quote, because a market cap and a P/E are a live price
     // against a filed denominator. Crypto has no filings, and neither do
     // funds; both come back as every-field-null and every row hides.
-    const filings = !hasIssuerFilings || quoteSrc.isStale
-        ? null
-        : await fundamentalsFor(symbol, quoteSrc.price);
+    const filings = hasIssuerFilings ? await fundamentalsFor(symbol, quoteSrc.isStale ? null : quoteSrc.price) : null;
 
     const quote = {
         "01. symbol": symbol,
@@ -64,6 +62,7 @@ export async function stockResponse(symbol: string, quoteSrc: Quote,
         beta: null,
         epsTTM: filings?.epsTTM ?? null,
         dividendYield: filings?.dividendYield ?? null,
+        dividendsPerShareTTM: filings?.dividendsPerShareTTM ?? null,
         netMargin: filings?.netMargin ?? null,
         revenueGrowth: filings?.revenueGrowth ?? null,
         grossMargin: filings?.grossMargin ?? null,

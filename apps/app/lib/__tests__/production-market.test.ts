@@ -36,6 +36,11 @@ const minute = { data: [
     ohlc(date("2026-11-17T14:30:00Z"), 101),
     ohlc(date("2026-11-17T14:31:00Z"), 105),
 ] }
+const intraday = { data: [
+    ...[40, 45, 50, 55].map((m, i) => ohlc(date(`2026-11-16T20:${m}:00Z`), 97 + i)),
+    ohlc(date("2026-11-17T14:30:00Z"), 101),
+    ohlc(date("2026-11-17T14:35:00Z"), 105),
+] }
 const snapshot = { lt: { p: "105", tm: now - 2000 }, p1d: { c: "100" },
     "1d": { o: "101", h: "106", l: "100", v: "123" }, "52w": { h: "120", l: "50" } }
 
@@ -53,6 +58,9 @@ const sends: URL[] = []
 let denyDatabase = false
 const limited = new Set<string>()
 const timeouts = new Set<string>()
+let enforceRollingBudget = false
+const claims: number[] = []
+let secIssuerFixture = false
 function request(path: string, headers: Record<string, string> = {}) {
     return new NextRequest("https://app.fixture.test" + path, { headers })
 }
@@ -83,6 +91,12 @@ beforeAll(() => {
             if (action === "market_acquire") {
                 const value = cache.get(data.p_key) as { expiresAt: number } | undefined
                 const fresh = value && value.expiresAt > Date.now() / 1000
+                if (!fresh && enforceRollingBudget && data.p_endpoint === "time_series") {
+                    if (claims.filter(time => time > Date.now() - 60_000).length >= data.p_limit) {
+                        return Response.json({ status: value ? "stale" : "limited", value })
+                    }
+                    claims.push(Date.now())
+                }
                 return Response.json(fresh ? { status: "hit", value }
                     : limited.has(data.p_endpoint) ? { status: value ? "stale" : "limited", value }
                     : { status: "claimed", value })
@@ -97,7 +111,8 @@ beforeAll(() => {
             sends.push(url)
             if (timeouts.has(url.searchParams.get("ticker") ?? "")) throw new TypeError("Fixture upstream timeout")
             if (url.pathname.endsWith("time_series")) {
-                return Response.json(url.searchParams.get("interval") === "1m" ? minute : daily)
+                const interval = url.searchParams.get("interval")
+                return Response.json(interval === "1m" ? minute : interval === "5m" ? intraday : daily)
             }
             if (url.pathname.endsWith("/price")) return Response.json({ p: 105 })
             if (url.pathname.endsWith("ticker_snapshot")) return Response.json(snapshot)
@@ -105,7 +120,23 @@ beforeAll(() => {
                 { ticker, currency: "USD", mic: "XNAS", asset_type: "COMMON_STOCK", security: "Sample issuer" },
             ] })
         }
-        if (url.hostname.endsWith("sec.gov")) return Response.json({})
+        if (url.hostname.endsWith("sec.gov")) {
+            if (secIssuerFixture && url.pathname === "/files/company_tickers.json") {
+                return Response.json({ "0": { cik_str: 789019, ticker: "MSFT", title: "Microsoft" } })
+            }
+            if (secIssuerFixture && url.pathname.endsWith("/CIK0000789019.json")) {
+                const year = { start: "2025-07-01", end: "2026-06-30", filed: "2026-07-31", form: "10-K" }
+                return Response.json({ facts: { "us-gaap": {
+                    Revenues: { units: { USD: [{ ...year, val: 200 }] } },
+                    NetIncomeLoss: { units: { USD: [{ ...year, val: 50 }] } },
+                    EarningsPerShareDiluted: { units: { "USD/shares": [{ ...year, val: 10 }] } },
+                    CommonStockDividendsPerShareCashPaid: { units: { "USD/shares": [{ ...year, val: 2 }] } },
+                }, dei: { EntityCommonStockSharesOutstanding: { units: {
+                    shares: [{ end: "2026-10-31", val: 7_000_000_000 }],
+                } } } } })
+            }
+            return Response.json({})
+        }
         if (url.hostname.includes("news") || url.pathname.includes("rss") || url.hostname === "feeds.npr.org") {
             return new Response('<?xml version="1.0"?><rss><channel><item><title>Fixture headline</title><link>https://publisher.test/story</link></item></channel></rss>')
         }
@@ -127,7 +158,7 @@ describe("production market route composition", () => {
         expect(sends).toHaveLength(0)
     })
 
-    test("bounds display prices per symbol and keeps them out of unopted quote batches", async () => {
+    test("opening Watchlist quotes spends zero vendor history requests and keeps display prices out of valuation", async () => {
         const before = sends.length
         const display = await stats(request("/api/market-stats?symbols=AMZN,AMD,GOOGL&schemaVersion=1&displayPrices=1"))
         const body = await display.json()
@@ -137,6 +168,9 @@ describe("production market route composition", () => {
         expect(requests).toHaveLength(3)
         expect(requests.every(url => url.pathname.endsWith("/price") && !url.searchParams.has("symbols")
             && !url.searchParams.get("ticker")?.includes(","))).toBe(true)
+        const oldClient = await sparklines(request("/api/sparklines?symbols=AMZN,AMD,GOOGL"))
+        expect(await oldClient.json()).toEqual({ sparklines: {} })
+        expect(sends).toHaveLength(before)
         const repeat = await stats(request("/api/market-stats?symbols=AMZN,AMD,GOOGL&schemaVersion=1&displayPrices=1"))
         expect(await repeat.json()).toMatchObject({ stats: body.stats })
         expect(sends).toHaveLength(before)
@@ -156,16 +190,53 @@ describe("production market route composition", () => {
         expect(requests[0].searchParams.get("ticker")).toBe("BRK.B")
     })
 
-    test("cold sparklines avoid provider calls and daily history is shared across windows", async () => {
+    test("cold Market Overview sparklines acquire once and share daily history across windows", async () => {
         const before = sends.length
-        const cold = await sparklines(request("/api/sparklines?symbols=NVDA"))
-        expect(await cold.json()).toEqual({ sparklines: {} })
-        expect(sends).toHaveLength(before)
-        await candles(request("/api/candles?range=1M&symbol=NVDA"))
-        await candles(request("/api/candles?range=1Y&symbol=NVDA"))
-        const warm = await sparklines(request("/api/sparklines?symbols=NVDA"))
-        expect(await warm.json()).toEqual({ sparklines: { NVDA: [99, 100] } })
+        const cold = await sparklines(request("/api/sparklines?symbols=SPY"))
+        expect(await cold.json()).toEqual({ sparklines: { SPY: [99, 100] } })
+        expect(sends).toHaveLength(before + 1)
+        await candles(request("/api/candles?range=1M&symbol=SPY"))
+        await candles(request("/api/candles?range=1Y&symbol=SPY"))
+        const warm = await sparklines(request("/api/sparklines?symbols=SPY"))
+        expect(await warm.json()).toEqual({ sparklines: { SPY: [99, 100] } })
         expect(sends.splice(before)).toHaveLength(1)
+    })
+
+    test("coalesces simultaneous cold day and week charts while low-priority requests leave capacity", async () => {
+        const saved = new Map(cache)
+        const before = sends.length
+        cache.clear()
+        claims.length = 0
+        enforceRollingBudget = true
+        try {
+            const [overview, day, week] = await Promise.all([
+                sparklines(request("/api/sparklines?symbols=SPY,QQQ,IWM,DIA")),
+                history(request("/api/history-batch?range=1D&symbols=AMZN")),
+                history(request("/api/history-batch?range=1W&symbols=AMZN")),
+            ]).then(rows => Promise.all(rows.map(row => row.json())))
+            expect(Object.keys(overview.sparklines).length).toBeGreaterThan(0)
+            expect(Object.keys(overview.sparklines).length).toBeLessThanOrEqual(2)
+            expect(day.results.AMZN).toMatchObject({
+                session: "2026-11-16", currentSession: { session: "2026-11-17", points: [{ c: 101 }, { c: 105 }] },
+            })
+            expect(week.results.AMZN.points).toMatchObject([{ c: 100 }, { c: 105 }])
+            const chartReqs = sends.slice(before).filter(url => url.searchParams.get("ticker") === "AMZN")
+            expect(chartReqs.map(url => url.searchParams.get("interval"))).toEqual(["5m"])
+            expect(claims.length).toBeLessThanOrEqual(3)
+            const display = await (await stats(request("/api/market-stats?symbols=AMZN&schemaVersion=1&displayPrices=1"))).json()
+            expect(display.metadataBySymbol.AMZN).toMatchObject({ source: "Finazon chart-close", price: 105, changePct: 5 })
+            const strict = await (await stats(request("/api/market-stats?symbols=AMZN&schemaVersion=1"))).json()
+            expect(strict.metadataBySymbol.AMZN?.source).not.toBe("Finazon chart-close")
+            vi.setSystemTime(now + 62_000)
+            const next = await (await sparklines(request("/api/sparklines?symbols=SPY,QQQ,IWM,DIA"))).json()
+            expect(Object.keys(next.sparklines).length).toBeGreaterThan(Object.keys(overview.sparklines).length)
+        } finally {
+            enforceRollingBudget = false
+            vi.setSystemTime(now)
+            cache.clear()
+            for (const [key, value] of saved) cache.set(key, value)
+            sends.splice(before)
+        }
     })
 
     test("keeps the overview available before the ranking cache has usable quotes", async () => {
@@ -180,6 +251,25 @@ describe("production market route composition", () => {
             expect(sends).toHaveLength(0)
         } finally {
             original.forEach((value, key) => cache.set(key, value))
+        }
+    })
+
+    test("returns SEC denominators and margins even with a cold and exhausted quote budget", async () => {
+        const before = sends.length
+        secIssuerFixture = true
+        for (const endpoint of ["price", "ticker_snapshot", "time_series"]) limited.add(endpoint)
+        try {
+            const profile = await stock(request("/api/stock?profile=1&symbol=MSFT"))
+            expect(profile.status).toBe(200)
+            expect(await profile.json()).toMatchObject({
+                quote: { "05. price": "N/A" },
+                overview: { MarketCapitalization: "0", PERatio: "N/A" },
+                stats: { epsTTM: 10, netMargin: 25, dividendsPerShareTTM: 2, sharesOutstanding: 7000 },
+            })
+            expect(sends).toHaveLength(before)
+        } finally {
+            secIssuerFixture = false
+            limited.clear()
         }
     })
 
@@ -261,7 +351,7 @@ describe("production market route composition", () => {
         const wire = await response.json()
         expect(wire.results.VOO).toMatchObject({ complete: true, source: "Finazon", points: [{ c: 99 }, { c: 100 }] })
         expect(wire.unavailable.BTCUSD.status).toBe("unsupported")
-        expect(await (await sparklines(request("/api/sparklines?symbols=VOO"))).json()).toEqual({ sparklines: { VOO: [99, 100] } })
+        expect(await (await sparklines(request("/api/sparklines?symbols=VOO"))).json()).toMatchObject({ sparklines: { VOO: [99, 100] } })
         expect(sends.every(url => url.hostname === "api.finazon.io")).toBe(true)
         expect(sends.every(url => url.searchParams.get("apikey") === null)).toBe(true)
         expect(sends.filter(url => url.searchParams.get("interval") === "1d")

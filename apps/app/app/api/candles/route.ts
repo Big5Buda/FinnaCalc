@@ -12,8 +12,8 @@ export async function GET(request: NextRequest) {
     if (!symbol || symbol.length > 16) return NextResponse.json({ error: "symbol is required" }, { status: 400 })
     try {
         if (!(await admittedEquities([symbol])).admitted.length) throw new MarketUnavailable("unsupported")
-        const { timeframe, start, rows, adjustment, served } = candleRequest(params)
-        const series = await productionMarket().candles(symbol, timeframe, start, rows, adjustment)
+        const { timeframe, start, rows, adjustment, served, sharedWeek } = candleRequest(params)
+        const { series } = await productionMarket().history(symbol, timeframe, start, rows, adjustment, "interactive", sharedWeek)
         return NextResponse.json(candleResponse(symbol, served, start, series, false, timeframe),
             { headers: { "Cache-Control": "no-store" } })
     } catch (error) { return marketError(error, "Price history is unavailable.") }

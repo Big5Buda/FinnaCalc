@@ -87,19 +87,9 @@ const exchangeDate = new Intl.DateTimeFormat("en-CA", {
     day: "2-digit",
 }).format;
 
-/**
- * Below this a session is a scatter of dots, not a chart.
- *
- * It was 2, which is the arithmetic minimum for a line and nowhere near
- * enough to be one. The free plan serves the IEX feed, one venue out of many,
- * so a thin name can print two or three bars in a whole pre-market and a
- * stock page opened before the bell drew exactly those: two dots, no line,
- * under today's date. Twelve bars is an hour of a 5-minute session or twelve
- * minutes of a 1-minute one; under that the previous session is drawn
- * instead, labelled with its own date, which is what the app says it is
- * showing anyway.
- */
-const MIN_SESSION_BARS = 12;
+// Match the native line threshold. A fuller prior session takes precedence
+// over the first few prints, while Analysis receives today's points separately.
+const MIN_SESSION_BARS = 4;
 
 type Bar = MarketBar;
 
@@ -144,7 +134,7 @@ function latestDrawableSession(
     }
 
     const days = [...byDate.keys()].sort();
-    let date = days[days.length - 1];
+    let date = days.slice().reverse().find(day => (byDate.get(day)?.length ?? 0) >= 2) ?? days[days.length - 1];
     for (let i = days.length - 1; i >= 0; i--) {
         if ((byDate.get(days[i]) as Bar[]).length >= MIN_SESSION_BARS) {
             date = days[i];
@@ -187,10 +177,11 @@ export function candleRequest(params: URLSearchParams, now = Date.now()) {
     // holding actually earned. Charts stay on the split-only default.
     const adjustment: BarAdjustment = params.get("adjustment") === "all" ? "all" : "split";
 
-    return { served, timeframe, start, rows, adjustment };
+    return { served, timeframe, start, rows, adjustment, sharedWeek: served === "1W" && interval === null };
 }
 
-export function candleResponse(symbol: string, served: string, start: Date, series: MarketBar[], inferCoverage: boolean, timeframe?: BarTimeframe) {
+export function candleResponse(symbol: string, served: string, start: Date, series: MarketBar[], inferCoverage: boolean,
+    timeframe?: BarTimeframe, now = Date.now()) {
     // 1D means the latest session, not the last four calendar days: markets
     // close, and a Monday request must not draw Thursday and Friday too.
     // The window above is deliberately wider than a day so a long weekend
@@ -198,7 +189,7 @@ export function candleResponse(symbol: string, served: string, start: Date, seri
     const chosen = served === "1D" ? latestDrawableSession(series, timeframe) : null;
     const trimmed = chosen ? chosen.bars : series;
 
-    const points = trimmed
+    const mapPoints = (bars: MarketBar[]) => bars
         .map((bar) => ({
             t: Math.round(Date.parse(bar.t) / 1000),
             c: bar.c,
@@ -207,6 +198,10 @@ export function candleResponse(symbol: string, served: string, start: Date, seri
             l: bar.l,
         }))
         .filter((point) => Number.isFinite(point.t) && Number.isFinite(point.c));
+    const points = mapPoints(trimmed);
+    const currentDate = exchangeDate(new Date(now));
+    const currentPoints = served === "1D"
+        ? mapPoints(series.filter(bar => exchangeDate(new Date(bar.t)) === currentDate)) : [];
 
     // On the long window, say whether this is the symbol's whole life or
     // just as far back as the plan reaches.
@@ -242,6 +237,9 @@ export function candleResponse(symbol: string, served: string, start: Date, seri
         range: served,
         points,
         ...(chosen ? { session: chosen.date, previousClose: chosen.previousClose } : {}),
+        ...(currentPoints.length >= 2 ? { currentSession: {
+            session: currentDate, points: currentPoints, asOf: currentPoints.at(-1)!.t,
+        } } : {}),
         ...(coversAllHistory === undefined ? {} : { coversAllHistory, earliest }),
     };
 }

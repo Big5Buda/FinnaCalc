@@ -1,4 +1,4 @@
-import { MarketAcquisition, MarketUnavailable, type Acquired, type Endpoint } from "./acquisition"
+import { MarketAcquisition, MarketUnavailable, type Acquired, type Endpoint, type HistoryDemand } from "./acquisition"
 import { equitySymbol, epoch, numeric, positive, previousWeekday, type BarAdjustment, type BarTimeframe,
     type EquityMarketData, type MarketBar, type MarketListing, type MarketObservation } from "./contracts"
 
@@ -83,7 +83,7 @@ export type HistoryReading = { series: MarketBar[]; fetchedAt: number; expiresAt
 
 export type QuoteReading = {
     observation: MarketObservation
-    basis: "snapshot" | "regular-close"
+    basis: "snapshot" | "regular-close" | "chart-close"
     fetchedAt: number
     expiresAt: number
 }
@@ -100,11 +100,16 @@ function minuteParams(ticker: string) {
     return { ticker: finazonTicker(ticker), interval: "1m", order: "desc", prepost: "false", adjust: "splits", page: "0", page_size: "1000" }
 }
 
-export function minuteObservation(value: unknown, now = Date.now()): MarketObservation | null {
+function chartParams(ticker: string, adjustment: BarAdjustment) {
+    return { ticker: finazonTicker(ticker), interval: "5m", order: "desc", prepost: "true",
+        adjust: adjustment === "all" ? "all" : "splits", page_size: "1000", page: "0" }
+}
+
+function intradayObservation(value: unknown, now: number, barMinutes: number): MarketObservation | null {
     const bars = finazonBars(value, now).filter(bar => {
         const time = Date.parse(bar.t)
         const minute = nyMinute(time)
-        return time + 60_000 <= now && minute >= 570 && minute <= 959
+        return time + barMinutes * 60_000 <= now && minute >= 570 && minute + barMinutes <= 960
     })
     const last = bars[bars.length - 1]
     if (!last) return null
@@ -114,14 +119,33 @@ export function minuteObservation(value: unknown, now = Date.now()): MarketObser
     const earlier = bars.filter(bar => sessionDay(Date.parse(bar.t)) !== day)
     const prior = earlier[earlier.length - 1]
     const previousClose = prior && sessionDay(Date.parse(prior.t)) === previousWeekday(day)
-        && nyMinute(Date.parse(prior.t)) === 959 ? prior.c : null
+        && nyMinute(Date.parse(prior.t)) + barMinutes === 960 ? prior.c : null
     const session = bars.filter(bar => sessionDay(Date.parse(bar.t)) === day)
     const complete = session.length > 0 && nyMinute(Date.parse(session[0].t)) === 570
-        && session.every((bar, index) => Date.parse(bar.t) === Date.parse(session[0].t) + index * 60_000)
-    return { price: last.c, observedAt: new Date(lastTime + 60_000).toISOString(), previousClose,
+        && session.every((bar, index) => Date.parse(bar.t) === Date.parse(session[0].t) + index * barMinutes * 60_000)
+    return { price: last.c, observedAt: new Date(lastTime + barMinutes * 60_000).toISOString(), previousClose,
         open: complete ? session[0].o : null, high: complete ? Math.max(...session.map(bar => bar.h)) : null,
         low: complete ? Math.min(...session.map(bar => bar.l)) : null,
         volume: complete ? session.reduce((total, bar) => total + bar.v, 0) : null, high52: null, low52: null }
+}
+
+export function minuteObservation(value: unknown, now = Date.now()): MarketObservation | null {
+    return intradayObservation(value, now, 1)
+}
+
+function weekBars(bars: MarketBar[]): MarketBar[] {
+    const days = [...new Set(bars.map(bar => sessionDay(Date.parse(bar.t))))].slice(-5)
+    const buckets = new Map<number, MarketBar>()
+    for (const bar of bars) {
+        const time = Date.parse(bar.t)
+        if (sessionDay(time) < days[0]) continue
+        const bucket = Math.floor(time / 1_800_000) * 1_800_000
+        const current = buckets.get(bucket)
+        buckets.set(bucket, current
+            ? { ...current, h: Math.max(current.h, bar.h), l: Math.min(current.l, bar.l), c: bar.c, v: current.v + bar.v }
+            : { ...bar, t: new Date(bucket).toISOString() })
+    }
+    return [...buckets.values()]
 }
 
 export function preferredReading(snapshot: QuoteReading | null, minute: QuoteReading | null, now: number): QuoteReading | null {
@@ -140,7 +164,8 @@ export class FinazonMarket implements EquityMarketData {
         return (await this.acquire(endpoint, parameters, ttl)).data
     }
 
-    private async acquire(endpoint: Endpoint, parameters: Record<string, string>, ttl: number): Promise<Acquired> {
+    private async acquire(endpoint: Endpoint, parameters: Record<string, string>, ttl: number,
+        demand: HistoryDemand = "interactive"): Promise<Acquired> {
         const key = this.env.FINAZON_API_KEY?.trim()
         if (!key) throw new MarketUnavailable("configuration")
         const params = new URLSearchParams(parameters)
@@ -166,7 +191,7 @@ export class FinazonMarket implements EquityMarketData {
             const data: unknown = await response.json().catch(() => { throw new MarketUnavailable("upstream") })
             if (!data || typeof data !== "object") throw new MarketUnavailable("upstream")
             return { value: { data }, negative: Array.isArray(object(data).data) && (object(data).data as unknown[]).length === 0 }
-        })
+        }, demand)
     }
 
     async observation(raw: string): Promise<MarketObservation | null> {
@@ -180,7 +205,7 @@ export class FinazonMarket implements EquityMarketData {
     }
 
     async minuteClose(ticker: string): Promise<QuoteReading | null> {
-        const value = await this.acquire("time_series", minuteParams(ticker), Math.max(300, finazonQuoteTTL(this.clock())))
+        const value = await this.acquire("time_series", minuteParams(ticker), Math.max(300, finazonQuoteTTL(this.clock())), "supporting")
         return this.parseReading(value, "regular-close")
     }
 
@@ -192,6 +217,14 @@ export class FinazonMarket implements EquityMarketData {
         ])
         return snapshots.map((snapshot, index) => preferredReading(
             this.parseReading(snapshot, "snapshot"), this.parseReading(minutes[index], "regular-close"), this.clock()))
+    }
+
+    async cachedChartQuotes(tickers: string[]): Promise<(QuoteReading | null)[]> {
+        if (!this.configured) throw new MarketUnavailable("configuration")
+        const now = this.clock()
+        const values = await this.acquisition.read("time_series", tickers.map(ticker =>
+            new URLSearchParams(chartParams(ticker, "split"))))
+        return values.map(value => this.parseReading(value, "chart-close"))
     }
 
     private parseDisplayPrice(value: Acquired | null): DisplayPriceReading | null {
@@ -219,7 +252,8 @@ export class FinazonMarket implements EquityMarketData {
         if (!value) return null
         const now = this.clock()
         try {
-            const observation = basis === "snapshot" ? finazonObservation(value.data, now) : minuteObservation(value.data, now)
+            const observation = basis === "snapshot" ? finazonObservation(value.data, now)
+                : intradayObservation(value.data, now, basis === "chart-close" ? 5 : 1)
             return observation ? { observation, basis, fetchedAt: value.fetchedAt ?? 0, expiresAt: value.expiresAt ?? 0 } : null
         } catch (error) {
             if (!(error instanceof MarketUnavailable)) throw error
@@ -239,13 +273,14 @@ export class FinazonMarket implements EquityMarketData {
             adjust: adjustment === "all" ? "all" : "splits", page_size: String(rows), page: String(page) }
     }
 
-    // Daily ranges share a rolling year, including Watchlist sparklines and
-    // portfolio returns. The default day chart shares a recent 5-minute
-    // acquisition across midnight and trims to an exchange session locally.
-    private canonicalHistory(ticker: string, timeframe: BarTimeframe, start: number, adjustment: BarAdjustment) {
-        if (timeframe === "5Min" && this.clock() - start <= 7.01 * day) {
-            return { ticker: finazonTicker(ticker), interval: "5m", order: "desc", prepost: "true",
-                adjust: adjustment === "all" ? "all" : "splits", page_size: "1000", page: "0" }
+    // Daily consumers share 400 bars. Default 1D and 1W share the same
+    // recent 5-minute bars, with 1W bucketed to 30 minutes at response time.
+    private canonicalHistory(ticker: string, timeframe: BarTimeframe, start: number, adjustment: BarAdjustment, sharedWeek: boolean) {
+        if (sharedWeek || (timeframe === "5Min" && this.clock() - start <= 7.01 * day)) return chartParams(ticker, adjustment)
+        const age = this.clock() - start
+        if (timeframe === "1Week" && age >= 5 * 365 * day && age < 1840 * day) {
+            return { ticker: finazonTicker(ticker), interval: "1w", order: "desc", prepost: "false",
+                adjust: adjustment === "all" ? "all" : "splits", page_size: "300", page: "0" }
         }
         if (timeframe !== "1Day" || this.clock() - start > 371 * day) return null
         return { ticker: finazonTicker(ticker), interval: "1d", order: "desc", prepost: "false",
@@ -254,28 +289,36 @@ export class FinazonMarket implements EquityMarketData {
 
     private historyTTL(timeframe: BarTimeframe) {
         const active = finazonQuoteTTL(this.clock()) === 60
-        if (timeframe === "1Day" || timeframe === "1Week") return active ? 1800 : 21600
+        if (timeframe === "1Week") return 21600
+        if (timeframe === "1Day") return active ? 1800 : 21600
         return active ? 300 : 1800
     }
 
+    private historySeries(value: unknown, now: number, from: number, rows: number, timeframe: BarTimeframe, canonical: boolean) {
+        const bars = finazonBars(value, now)
+        const series = canonical && timeframe === "30Min" ? weekBars(bars) : bars
+        return series.filter(bar => Date.parse(bar.t) >= from).slice(-rows)
+    }
+
     async cachedDaily(tickers: string[], start: Date, rows: number): Promise<(MarketBar[] | null)[]> {
+        const now = this.clock() / 1000
         return (await this.cachedHistory(tickers, "1Day", start, rows, "split")).map(reading =>
-            reading && reading.expiresAt > this.clock() / 1000 ? reading.series : null)
+            reading && reading.expiresAt > now ? reading.series : null)
     }
 
     async cachedHistory(tickers: string[], timeframe: BarTimeframe, start: Date, rows: number,
-        adjustment: BarAdjustment): Promise<(HistoryReading | null)[]> {
+        adjustment: BarAdjustment, sharedWeek = false): Promise<(HistoryReading | null)[]> {
         if (!this.configured) throw new MarketUnavailable("configuration")
         const from = start.getTime()
-        const canonical = tickers.map(ticker => this.canonicalHistory(ticker, timeframe, from, adjustment))
+        const canonical = tickers.map(ticker => this.canonicalHistory(ticker, timeframe, from, adjustment, sharedWeek))
         if (rows > 1000 && !canonical.every(Boolean)) return tickers.map(() => null)
         const entries = await this.acquisition.read("time_series", tickers.map((ticker, index) =>
             new URLSearchParams(canonical[index] ?? this.historyParams(ticker, timeframe, from, rows, adjustment, 0))))
         const now = this.clock()
-        return entries.map(entry => {
+        return entries.map((entry, index) => {
             if (!entry?.fetchedAt || !entry.expiresAt || entry.expiresAt <= entry.fetchedAt) return null
             try {
-                return { series: finazonBars(entry.data, now).filter(bar => Date.parse(bar.t) >= from).slice(0, rows),
+                return { series: this.historySeries(entry.data, now, from, rows, timeframe, !!canonical[index]),
                     fetchedAt: entry.fetchedAt, expiresAt: entry.expiresAt }
             } catch (error) {
                 if (!(error instanceof MarketUnavailable)) throw error
@@ -289,7 +332,7 @@ export class FinazonMarket implements EquityMarketData {
     }
 
     async history(raw: string, timeframe: BarTimeframe, start: Date, rows: number,
-        adjustment: BarAdjustment): Promise<HistoryReading> {
+        adjustment: BarAdjustment, demand: HistoryDemand = "interactive", sharedWeek = false): Promise<HistoryReading> {
         const ticker = equitySymbol(raw)
         const from = start.getTime(), now = this.clock()
         if (!ticker || !Object.hasOwn(intervals, timeframe) || (adjustment !== "all" && adjustment !== "split")
@@ -297,10 +340,10 @@ export class FinazonMarket implements EquityMarketData {
             || !Number.isSafeInteger(rows) || rows < 1 || rows > 10_000) throw new MarketUnavailable("unsupported")
         // Round the upstream window down to a whole UTC day. Apply the exact
         // caller cutoff locally and preserve the oldest acquisition in a paged result.
-        const canonical = this.canonicalHistory(ticker, timeframe, from, adjustment)
+        const canonical = this.canonicalHistory(ticker, timeframe, from, adjustment, sharedWeek)
         if (canonical) {
-            const value = await this.acquire("time_series", canonical, this.historyTTL(timeframe))
-            return { series: finazonBars(value.data, now).filter(bar => Date.parse(bar.t) >= from).slice(0, rows),
+            const value = await this.acquire("time_series", canonical, this.historyTTL(timeframe), demand)
+            return { series: this.historySeries(value.data, now, from, rows, timeframe, true),
                 fetchedAt: value.fetchedAt ?? 0, expiresAt: value.expiresAt ?? 0 }
         }
         const pageSize = Math.min(rows, 1000)
@@ -308,7 +351,7 @@ export class FinazonMarket implements EquityMarketData {
         let fetchedAt = Infinity, expiresAt = Infinity
         for (let page = 0; page < Math.ceil(rows / pageSize); page++) {
             const params = this.historyParams(ticker, timeframe, from, pageSize, adjustment, page)
-            const value = await this.acquire("time_series", params, this.historyTTL(timeframe))
+            const value = await this.acquire("time_series", params, this.historyTTL(timeframe), demand)
             const bars = finazonBars(value.data, now)
             all.push(...bars)
             fetchedAt = Math.min(fetchedAt, value.fetchedAt ?? 0)

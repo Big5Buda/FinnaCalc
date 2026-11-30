@@ -3,7 +3,7 @@ import { candleRequest, candleResponse } from "@/lib/market-provider/candle-resp
 import { admittedEquities, productionMarket } from "@/lib/market-provider/production"
 import { marketError, marketSymbolsParameter } from "@/lib/market-provider/route-response"
 import { displayHistoryRetention } from "@/lib/market-provider/finazon"
-import { marketQuota, MarketUnavailable } from "@/lib/market-provider/acquisition"
+import { historyQuota, marketQuota, MarketUnavailable } from "@/lib/market-provider/acquisition"
 
 export const dynamic = "force-dynamic"
 export const maxDuration = 30
@@ -16,21 +16,25 @@ export async function GET(request: NextRequest) {
     }
     try {
         const { admitted } = await admittedEquities(wanted.symbols)
-        const { timeframe, start, rows, adjustment, served } = candleRequest(params)
+        const { timeframe, start, rows, adjustment, served, sharedWeek } = candleRequest(params)
         const market = productionMarket()
-        const history = await market.cachedHistory(admitted, timeframe, start, rows, adjustment)
+        const history = await market.cachedHistory(admitted, timeframe, start, rows, adjustment, sharedWeek)
         const now = Date.now() / 1000
         const display = params.get("displayHistory") === "1"
-        const missing = admitted.filter((_, index) => (history[index]?.expiresAt ?? 0) <= now).sort()
+        const cold = admitted.filter((_, index) => (history[index]?.series.length ?? 0) < 2).sort()
+        const expired = admitted.filter((_, index) => (history[index]?.series.length ?? 0) >= 2 && history[index]!.expiresAt <= now).sort()
+        const demand = admitted.length === 1 || served === "1D" || served === "1W" ? "interactive" : "analysis"
         const { rpm, total } = marketQuota("time_series")
-        const perBatch = Math.min(Math.max(1, rpm - 1), total, 12)
-        if (missing.length && rpm > 0 && perBatch > 0) {
-            const startIndex = Math.floor(now / 60) * perBatch % missing.length
-            const foreground = [...missing.slice(startIndex), ...missing.slice(0, startIndex)].slice(0, perBatch)
+        const perBatch = Math.min(historyQuota(demand, rpm), total, 12)
+        if (perBatch > 0) {
+            const foreground = [cold, expired].flatMap(group => {
+                const startIndex = Math.floor(now / 60) * perBatch % group.length
+                return [...group.slice(startIndex), ...group.slice(0, startIndex)]
+            }).slice(0, perBatch)
             await Promise.all(foreground.map(async symbol => {
                 try {
                     const index = admitted.indexOf(symbol)
-                    const updated = await market.history(symbol, timeframe, start, rows, adjustment)
+                    const updated = await market.history(symbol, timeframe, start, rows, adjustment, demand, sharedWeek)
                     if (updated.series.length >= 2 || !history[index]) history[index] = updated
                 } catch (error) {
                     if (!(error instanceof MarketUnavailable)) throw error

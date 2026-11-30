@@ -49,11 +49,25 @@ export async function fetchQuote(symbol: string): Promise<{ quote: LiveQuote; li
     return { quote, listing }
 }
 
-/** Display-only prices carry fetch time and no market observation or day change. */
+/** Display-only fallback. Verified chart closes stay on this route. */
 export async function fetchDisplayQuotes(symbols: string[]) {
     const { quotes, admitted, listings, knownNames } = await fetchQuotes(symbols, "none")
-    const missing = [...admitted].filter(symbol => quotes.get(symbol)?.isStale !== false)
     const market = productionMarket()
+    const needsQuote = [...admitted].filter(symbol => {
+        const quote = quotes.get(symbol)
+        return quote?.isStale !== false || quote.changePct === null
+    })
+    const chartQuotes = await market.cachedChartQuotes(needsQuote)
+    const checkedAt = Date.now()
+    chartQuotes.forEach((reading, index) => {
+        if (!reading || !readingIsCurrent(reading, checkedAt)) return
+        const symbol = needsQuote[index]
+        const existing = quotes.get(symbol)
+        if (existing?.isStale === false && (reading.observation.previousClose === null
+            || Date.parse(reading.observation.observedAt) < Date.parse(existing.asOf))) return
+        quotes.set(symbol, liveQuote(reading, listings.get(symbol)?.name ?? knownNames[symbol] ?? null, checkedAt))
+    })
+    const missing = [...admitted].filter(symbol => quotes.get(symbol)?.isStale !== false)
     const cached = await market.cachedDisplayPrices(missing)
     const prices = new Map(missing.flatMap((symbol, index) => {
         const reading = cached[index]
