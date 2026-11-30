@@ -198,8 +198,9 @@ export class FinazonMarket implements EquityMarketData {
     }
 
     async displayPrice(ticker: string): Promise<DisplayPriceReading | null> {
-        const ttl = finazonQuoteTTL(this.clock()) === 60 ? 300 : 1200
-        return this.parseDisplayPrice(await this.acquire("price", { ticker: finazonTicker(ticker) }, ttl))
+        // Watchlist and category prices are informational. A longer shared
+        // window absorbs navigation bursts without extending valuation quotes.
+        return this.parseDisplayPrice(await this.acquire("price", { ticker: finazonTicker(ticker) }, 1800))
     }
 
     async cachedDisplayPrices(tickers: string[]): Promise<(DisplayPriceReading | null)[]> {
