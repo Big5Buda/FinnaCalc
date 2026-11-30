@@ -6,6 +6,13 @@ import { SEC_HEADERS } from "@/lib/sec"
 import { limitedSEC, mapBounded, publicMany } from "./cache"
 import type { Unavailable } from "./protocol"
 
+// Analysis covers sectors outside the smaller Discover category catalog.
+const additionalSectorLabels: Record<string, string> = {
+    utilities: "Utilities",
+    materials: "Materials",
+    "real-estate": "Real Estate",
+}
+
 async function readSEC<T>(url:string):Promise<{status:"ok";data:T}|{status:"no-data"}> {
     return limitedSEC(async()=>{
         const response=await fetch(url,{headers:SEC_HEADERS,cache:"no-store",signal:AbortSignal.timeout(10000)})
@@ -34,7 +41,7 @@ export async function factsBatch(symbols:string[], mode:string, now=Date.now()/1
         if (mode === "classification") {
             const entry=await analysisClassificationEntry(symbol,now,deadline)
             const classification=entry.value.classification
-            const sector=classification.status==="classified"&&classification.sectorId?sectorById(classification.sectorId)?.name??null:null
+            const sector=classification.status==="classified"&&classification.sectorId?(sectorById(classification.sectorId)?.name ?? additionalSectorLabels[classification.sectorId] ?? null):null
             results[symbol] = { ...label, name:entry.value.issuerName??label.name, sector:sector??label.sector, raw:raw(NO_FUNDAMENTALS), issuerCurrency:null, fiscalYear:null, sharesAsOf:null,
                 analysisClassification:classification, status:"no-data", source:entry.value.issuerName?"SEC submissions + SIC taxonomy":"curated catalog", asOf:null, fetchedAt:entry.fetchedAt, expiresAt:entry.expiresAt, provenance:{} }
             return

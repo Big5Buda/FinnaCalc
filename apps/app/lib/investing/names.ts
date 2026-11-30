@@ -34,7 +34,7 @@
  * rule as everywhere else here: we would rather leave a gap than invent.
  */
 
-import { SECTOR_UNIVERSE, symbolProfile } from "@/lib/investing/catalog"
+import { SECTOR_UNIVERSE, symbolProfile } from "./catalog"
 
 /** A day. The SEC file changes when companies list or rename, not hourly. */
 const REVALIDATE = 86400
@@ -314,7 +314,7 @@ export type SymbolMatch = { symbol: string; name: string }
  * "app" buried in its name, which is the behaviour the old route documented
  * and never delivered.
  */
-export async function searchSymbols(keywords: string, limit = 10): Promise<SymbolMatch[]> {
+export async function searchSymbols(keywords: string, limit = 10, listings: SymbolMatch[] = []): Promise<SymbolMatch[]> {
     const query = keywords.trim().toUpperCase()
     if (!query) return []
 
@@ -336,6 +336,10 @@ export async function searchSymbols(keywords: string, limit = 10): Promise<Symbo
         // every other route in this app speaks the tape's form.
         const symbol = rawSymbol.includes("-") ? rawSymbol.replace("-", ".") : rawSymbol
         if (!pool.has(symbol)) pool.set(symbol, prettyName(title))
+    }
+
+    for (const row of listings) {
+        if (!pool.has(row.symbol)) pool.set(row.symbol, row.name)
     }
 
     const scored: { symbol: string; name: string; score: number }[] = []

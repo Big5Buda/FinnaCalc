@@ -7,7 +7,7 @@
 import { apiGet } from "@/lib/api-client"
 import { websiteReview } from "@/lib/website-review"
 
-/** Do not request shared Alpaca data from the website while display rights are unresolved. */
+/** Keep website research on the configured TradingView displays. */
 async function marketGet<T>(path: string, query: Record<string, string> = {}): Promise<T> {
     if (websiteReview.useTradingView) throw new Error("Market displays are available through TradingView embeds.")
     return apiGet<T>(path, query)
@@ -151,7 +151,8 @@ export type StatementsResponse = SourceReport & {
 export const marketStats = (symbols: string[]) =>
     marketGet<{ stats: MarketStat[] }>("/api/market-stats", { symbols: symbols.join(",") })
 
-export const marketOverview = () => marketGet<MarketOverview>("/api/market-overview")
+export const marketOverview = (sector?: string) =>
+    marketGet<MarketOverview>("/api/market-overview", sector ? { sector } : {})
 
 export const stockDetail = (symbol: string) => marketGet<StockDetail>("/api/stock", { symbol })
 

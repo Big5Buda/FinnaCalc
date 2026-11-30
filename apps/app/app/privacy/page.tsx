@@ -90,6 +90,12 @@ export default function PrivacyPage() {
                         ]}
                     />
                     <P>
+                        For market quotes, charts, and ticker news, our servers send providers the relevant ticker
+                        symbols and request details, such as chart intervals. A ticker may come from a watchlist or
+                        a linked holding. These requests do not include your identity, holdings quantities, account
+                        balances, or brokerage credentials.
+                    </P>
+                    <P>
                         AI features require you to confirm you are 18 or older and give separate permission to
                         share data with Google. You can decline and use other features, or stop future AI sharing
                         in Account. Turning sharing off does not delete earlier conversation records.

@@ -223,8 +223,7 @@ function BrokeragePortfolioAnalysisPage() {
 
                     <Notice tone="info">
                         Sector mix, dividend income and portfolio beta are in the iOS app. They need
-                        per-symbol fundamentals, which this backend stopped carrying when market data moved to
-                        Alpaca — so they&rsquo;re left out here rather than estimated.
+                        per-symbol fundamentals beyond what this page can verify, so they&rsquo;re left out here.
                     </Notice>
                 </>
             )}

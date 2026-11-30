@@ -1,5 +1,10 @@
-import type { BarTimeframe } from "@/lib/alpaca"
-export const RANGES: Record<string, { timeframe: BarTimeframe; days: number }> = {
+import { previousWeekday, type BarAdjustment, type BarTimeframe, type MarketBar } from "./contracts";
+
+// Range pill → (timeframe, how far back).
+//
+// How many rows to ask for is NOT a property of the range: it depends on the
+// bar size, which the candlestick view overrides per request. See rowsFor.
+const RANGES: Record<string, { timeframe: BarTimeframe; days: number }> = {
     "1D": { timeframe: "5Min", days: 4 },
     "1W": { timeframe: "30Min", days: 9 },
     "1M": { timeframe: "1Day", days: 32 },
@@ -19,7 +24,7 @@ export const RANGES: Record<string, { timeframe: BarTimeframe; days: number }> =
 };
 
 // The candlestick view can ask for its own interval.
-export const INTERVALS: Record<string, BarTimeframe> = {
+const INTERVALS: Record<string, BarTimeframe> = {
     "1min": "1Min",
     "5min": "5Min",
     "15min": "15Min",
@@ -62,7 +67,7 @@ const MAX_ROWS = 10_000;
  *
  * So the rows follow the bars, not the pill.
  */
-export function rowsFor(timeframe: BarTimeframe, days: number): number {
+function rowsFor(timeframe: BarTimeframe, days: number): number {
     const needed = Math.ceil(BARS_PER_DAY[timeframe] * days * 1.1);
     return Math.min(MAX_ROWS, Math.max(100, needed));
 }
@@ -75,7 +80,7 @@ export function rowsFor(timeframe: BarTimeframe, days: number): number {
  * extended-hours bar under tomorrow, so a late print could invent a session
  * containing exactly one bar.
  */
-export const exchangeDate = new Intl.DateTimeFormat("en-CA", {
+const exchangeDate = new Intl.DateTimeFormat("en-CA", {
     timeZone: "America/New_York",
     year: "numeric",
     month: "2-digit",
@@ -96,7 +101,7 @@ export const exchangeDate = new Intl.DateTimeFormat("en-CA", {
  */
 const MIN_SESSION_BARS = 12;
 
-type Bar = { t: string; c: number; o: number; h: number; l: number };
+type Bar = MarketBar;
 
 /**
  * The most recent session that can actually be drawn, plus the close before it.
@@ -118,8 +123,15 @@ type Bar = { t: string; c: number; o: number; h: number; l: number };
  * The chosen date is returned so the app can say which day it is drawing
  * rather than labelling a stale session "today".
  */
-export function latestDrawableSession(
-    series: Bar[]
+const closeMinutes = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/New_York", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+})
+const intervalMinutes: Partial<Record<BarTimeframe, number>> = {
+    "1Min": 1, "5Min": 5, "15Min": 15, "30Min": 30, "1Hour": 60,
+}
+
+function latestDrawableSession(
+    series: Bar[], timeframe?: BarTimeframe
 ): { date: string; bars: Bar[]; previousClose: number | null } | null {
     if (series.length === 0) return null;
 
@@ -145,8 +157,91 @@ export function latestDrawableSession(
     // fetched, so this costs no extra request. Null when the window does not
     // reach back that far, and null means unknown, never zero.
     const earlier = series.filter((bar) => exchangeDate(new Date(bar.t)) < date);
-    const previousClose = earlier.length > 0 ? earlier[earlier.length - 1].c : null;
+    const priorDay = previousWeekday(date);
+    const minutes = timeframe ? intervalMinutes[timeframe] : undefined;
+    const close = minutes ? earlier.find(bar => {
+        if (exchangeDate(new Date(bar.t)) !== priorDay) return false;
+        const values = Object.fromEntries(closeMinutes.formatToParts(new Date(bar.t)).map(({ type, value }) => [type, value]));
+        return Number(values.hour) * 60 + Number(values.minute) + minutes === 960;
+    }) : null;
+    const previousClose = close?.c ?? null;
 
     return { date, bars: byDate.get(date) as Bar[], previousClose };
 }
 
+export function candleRequest(params: URLSearchParams, now = Date.now()) {
+    const range = (params.get("range") ?? "1M").toUpperCase();
+    const interval = params.get("interval");
+
+    // Echo back the range actually SERVED, not the one asked for. An unknown
+    // range quietly fell through to the 1M preset while the response still
+    // said "6M", so a caller could draw one month of bars under a six-month
+    // label and never know.
+    const served = Object.hasOwn(RANGES, range) ? range : "1M";
+    const preset = RANGES[served];
+    const timeframe = interval && Object.hasOwn(INTERVALS, interval) ? INTERVALS[interval] : preset.timeframe;
+    const start = new Date(now - preset.days * 24 * 60 * 60 * 1000);
+    const rows = rowsFor(timeframe, preset.days);
+
+    // Total return rather than price return, for callers asking what a
+    // holding actually earned. Charts stay on the split-only default.
+    const adjustment: BarAdjustment = params.get("adjustment") === "all" ? "all" : "split";
+
+    return { served, timeframe, start, rows, adjustment };
+}
+
+export function candleResponse(symbol: string, served: string, start: Date, series: MarketBar[], inferCoverage: boolean, timeframe?: BarTimeframe) {
+    // 1D means the latest session, not the last four calendar days: markets
+    // close, and a Monday request must not draw Thursday and Friday too.
+    // The window above is deliberately wider than a day so a long weekend
+    // still returns something; here it's trimmed back to one session.
+    const chosen = served === "1D" ? latestDrawableSession(series, timeframe) : null;
+    const trimmed = chosen ? chosen.bars : series;
+
+    const points = trimmed
+        .map((bar) => ({
+            t: Math.round(Date.parse(bar.t) / 1000),
+            c: bar.c,
+            o: bar.o,
+            h: bar.h,
+            l: bar.l,
+        }))
+        .filter((point) => Number.isFinite(point.t) && Number.isFinite(point.c));
+
+    // On the long window, say whether this is the symbol's whole life or
+    // just as far back as the plan reaches.
+    //
+    // It differs per symbol and the difference is not cosmetic. Every
+    // listing older than the free plan's floor comes back starting on the
+    // same week (AAPL, KO, GE, XOM and IBM all begin 2020-07-27), so for
+    // those "all time" would be a plain lie: Apple listed in 1980.
+    // Symbols that listed after the floor really do come back complete,
+    // which is why RDDT starts at its 2024 IPO and HOOD at its 2021 one.
+    //
+    // Decided from the request rather than a hardcoded floor date, so it
+    // cannot rot if the plan's horizon moves: a symbol whose first bar
+    // sits at the edge of the window we asked for was already trading
+    // before it, and one whose first bar is well inside the window began
+    // there. The tolerance leans toward reporting "not complete", because
+    // over-disclosing costs a sentence and under-disclosing is a false
+    // claim about what the user is looking at.
+    let coversAllHistory: boolean | undefined;
+    let earliest: string | undefined;
+    if ((served === "5Y" || served === "ALL") && points.length > 0) {
+        const firstBar = points[0].t * 1000;
+        const TOLERANCE_MS = 14 * 24 * 60 * 60 * 1000;
+        coversAllHistory = inferCoverage && firstBar > start.getTime() + TOLERANCE_MS;
+        earliest = exchangeDate(new Date(firstBar));
+    }
+
+    // `session` and `previousClose` ride along on 1D only. The app needs
+    // both to be honest: which day it is actually drawing, and the close
+    // the day's move is measured against.
+    return {
+        symbol,
+        range: served,
+        points,
+        ...(chosen ? { session: chosen.date, previousClose: chosen.previousClose } : {}),
+        ...(coversAllHistory === undefined ? {} : { coversAllHistory, earliest }),
+    };
+}

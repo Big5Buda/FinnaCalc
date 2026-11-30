@@ -1,0 +1,296 @@
+import { createHash } from "node:crypto"
+import { NextRequest } from "next/server"
+import { afterAll, beforeAll, describe, expect, test, vi } from "vitest"
+import { GET as candles } from "../../app/api/candles/route"
+import { GET as dividends } from "../../app/api/dividends/route"
+import { GET as history } from "../../app/api/history-batch/route"
+import { GET as capabilities } from "../../app/api/market-capabilities/route"
+import { GET as verified } from "../../app/api/market-data/v1/[route]/route"
+import { GET as marketNews } from "../../app/api/market-news/route"
+import { GET as news } from "../../app/api/news/route"
+import { GET as overview } from "../../app/api/market-overview/route"
+import { GET as stats } from "../../app/api/market-stats/route"
+import { GET as screener } from "../../app/api/screener/route"
+import { GET as sparklines } from "../../app/api/sparklines/route"
+import { GET as search } from "../../app/api/stock-search/route"
+import { GET as stock } from "../../app/api/stock/route"
+import { GET as movers } from "../../app/api/top-movers/route"
+import { GET as warm } from "../../app/api/cron/warm-market/route"
+import { minuteObservation } from "../market-provider/finazon"
+import { SECTOR_UNIVERSE } from "../investing/catalog"
+
+const now = Date.parse("2026-11-17T14:40:00Z")
+const ticker = SECTOR_UNIVERSE[0].stocks[0].symbol
+const reference = [
+    { symbol: ticker, name: "Sample issuer", exchange: "XNAS", assetType: "COMMON_STOCK" },
+    { symbol: "VOO", name: "Vanguard S&P 500 ETF", exchange: "ARCX", assetType: "ETF" },
+    { symbol: "BRK.B", name: "Berkshire Hathaway", exchange: "XNYS", assetType: "COMMON_STOCK" },
+    { symbol: "MSFT", name: "Microsoft", exchange: "XNAS", assetType: "COMMON_STOCK" },
+]
+const date = (value: string) => Date.parse(value) / 1000
+const ohlc = (t: number, c: number) => ({ t, o: c, h: c, l: c, c, v: 88 })
+const daily = { data: [ohlc(date("2026-11-13T05:00:00Z"), 99), ohlc(date("2026-11-16T05:00:00Z"), 100)] }
+const minute = { data: [
+    ohlc(date("2026-11-16T20:59:00Z"), 100),
+    ohlc(date("2026-11-17T14:30:00Z"), 101),
+    ohlc(date("2026-11-17T14:31:00Z"), 105),
+] }
+const snapshot = { lt: { p: "105", tm: now - 2000 }, p1d: { c: "100" },
+    "1d": { o: "101", h: "106", l: "100", v: "123" }, "52w": { h: "120", l: "50" } }
+
+const cache = new Map<string, unknown>()
+function cacheKey(endpoint: string, params: URLSearchParams) {
+    params.sort()
+    return createHash("sha256").update("finazon:us_stocks_essential:v2.1:" + endpoint + ":" + params).digest("hex")
+}
+function seedSnapshot(symbol: string) {
+    cache.set(cacheKey("ticker_snapshot", new URLSearchParams({ ticker: symbol })), {
+        data: snapshot, fetchedAt: now / 1000 - 3, expiresAt: now / 1000 + 55,
+    })
+}
+const sends: URL[] = []
+let denyDatabase = false
+function request(path: string, headers: Record<string, string> = {}) {
+    return new NextRequest("https://app.fixture.test" + path, { headers })
+}
+
+beforeAll(() => {
+    vi.setSystemTime(now)
+    vi.stubEnv("FINAZON_API_KEY", "fixture")
+    vi.stubEnv("NEXT_PUBLIC_SUPABASE_URL", "https://db.fixture.test")
+    vi.stubEnv("SUPABASE_SERVICE_ROLE_KEY", "fixture")
+    vi.stubEnv("CRON_SECRET", "fixture-cron")
+    seedSnapshot(ticker)
+    seedSnapshot("VOO")
+    vi.stubGlobal("fetch", async (input: string | URL | Request, options?: RequestInit) => {
+        const url = new URL(input instanceof Request ? input.url : input)
+        if (url.hostname === "db.fixture.test") {
+            if (denyDatabase) return Response.json({ error: "migration missing" }, { status: 404 })
+            const data = JSON.parse(String(options?.body ?? "{}"))
+            const action = url.pathname.split("/").at(-1)
+            if (action === "market_reference") {
+                const rows = data.p_search ? reference.filter(row => row.symbol.includes(data.p_search.toUpperCase())
+                    || row.name.toLowerCase().includes(data.p_search.toLowerCase()))
+                    : reference.filter(row => data.p_symbols.includes(row.symbol))
+                return Response.json(rows)
+            }
+            if (action === "market_read") {
+                return Response.json(Object.fromEntries(data.p_keys.flatMap((key: string) => cache.has(key) ? [[key, cache.get(key)]] : [])))
+            }
+            if (action === "market_acquire") {
+                return Response.json(cache.has(data.p_key)
+                    ? { status: "hit", value: cache.get(data.p_key) } : { status: "claimed" })
+            }
+            if (action === "market_finish") {
+                if (data.p_value) cache.set(data.p_key, data.p_value)
+                return Response.json(true)
+            }
+            if (action === "market_reference_ingest") return Response.json(data.p_rows.length)
+        }
+        if (url.hostname === "api.finazon.io") {
+            sends.push(url)
+            if (url.pathname.endsWith("time_series")) {
+                return Response.json(url.searchParams.get("interval") === "1m" ? minute : daily)
+            }
+            if (url.pathname.endsWith("/price")) return Response.json({ p: 105 })
+            if (url.pathname.endsWith("ticker_snapshot")) return Response.json(snapshot)
+            if (url.pathname.endsWith("tickers")) return Response.json({ data: [
+                { ticker, currency: "USD", mic: "XNAS", asset_type: "COMMON_STOCK", security: "Sample issuer" },
+            ] })
+        }
+        if (url.hostname.endsWith("sec.gov")) return Response.json({})
+        if (url.hostname.includes("news") || url.pathname.includes("rss") || url.hostname === "feeds.npr.org") {
+            return new Response('<?xml version="1.0"?><rss><channel><item><title>Fixture headline</title><link>https://publisher.test/story</link></item></channel></rss>')
+        }
+        throw new Error("Unexpected outbound provider: " + url.hostname)
+    })
+})
+
+afterAll(() => {
+    vi.unstubAllEnvs()
+    vi.unstubAllGlobals()
+    vi.useRealTimers()
+})
+
+describe("production market route composition", () => {
+    test("finds a directory-listed stock before it has a quote, without vendor calls", async () => {
+        const response = await search(request("/api/stock-search?keywords=Microsoft"))
+        expect(response.status).toBe(200)
+        expect(await response.json()).toContainEqual(expect.objectContaining({ "1. symbol": "MSFT" }))
+        expect(sends).toHaveLength(0)
+    })
+
+    test("bounds display prices per symbol and keeps them out of unopted quote batches", async () => {
+        const before = sends.length
+        const display = await stats(request("/api/market-stats?symbols=AMZN,AMD,GOOGL&schemaVersion=1&displayPrices=1"))
+        const body = await display.json()
+        expect(body.stats).toHaveLength(3)
+        expect(body.metadataBySymbol.AMZN).toMatchObject({ source: "Finazon price", asOf: null, price: 105, changePct: null })
+        const requests = sends.splice(before)
+        expect(requests).toHaveLength(3)
+        expect(requests.every(url => url.pathname.endsWith("/price") && !url.searchParams.has("symbols")
+            && !url.searchParams.get("ticker")?.includes(","))).toBe(true)
+        const repeat = await stats(request("/api/market-stats?symbols=AMZN,AMD,GOOGL&schemaVersion=1&displayPrices=1"))
+        expect(await repeat.json()).toMatchObject({ stats: body.stats })
+        expect(sends).toHaveLength(before)
+        const valued = await stats(request("/api/market-stats?symbols=AMZN&schemaVersion=1"))
+        expect((await valued.json()).metadataBySymbol.AMZN?.source).not.toBe("Finazon price")
+        sends.splice(before)
+    })
+
+    test("normalizes the verified Berkshire alias only at the provider boundary", async () => {
+        const before = sends.length
+        const dashed = await stats(request("/api/market-stats?symbols=BRK-B&schemaVersion=1&displayPrices=1"))
+        expect(await dashed.json()).toMatchObject({ stats: [{ symbol: "BRK-B", price: 105 }] })
+        const dotted = await stats(request("/api/market-stats?symbols=BRK.B&schemaVersion=1&displayPrices=1"))
+        expect(await dotted.json()).toMatchObject({ stats: [{ symbol: "BRK.B", price: 105 }] })
+        const requests = sends.splice(before)
+        expect(requests).toHaveLength(1)
+        expect(requests[0].searchParams.get("ticker")).toBe("BRK.B")
+    })
+
+    test("cold sparklines avoid provider calls and daily history is shared across windows", async () => {
+        const before = sends.length
+        const cold = await sparklines(request("/api/sparklines?symbols=NVDA"))
+        expect(await cold.json()).toEqual({ sparklines: {} })
+        expect(sends).toHaveLength(before)
+        await candles(request("/api/candles?range=1M&symbol=NVDA"))
+        await candles(request("/api/candles?range=1Y&symbol=NVDA"))
+        const warm = await sparklines(request("/api/sparklines?symbols=NVDA"))
+        expect(await warm.json()).toEqual({ sparklines: { NVDA: [99, 100] } })
+        expect(sends.splice(before)).toHaveLength(1)
+    })
+
+    test("keeps the overview available before the ranking cache has usable quotes", async () => {
+        const original = new Map(cache)
+        cache.clear()
+        try {
+            const response = await overview(request("/api/market-overview"))
+            expect(response.status).toBe(200)
+            expect(await response.json()).toEqual({
+                stocks: [], mostActive: [], gainers: [], losers: [], sectorSummary: [], timestamp: 0,
+            })
+            expect(sends).toHaveLength(0)
+        } finally {
+            original.forEach((value, key) => cache.set(key, value))
+        }
+    })
+
+    test("lists sector members with optional quotes without manufacturing OHLC or ranks", async () => {
+        const original = new Map(cache)
+        const sector = SECTOR_UNIVERSE[0]
+        cache.clear()
+        const priceOnly = { lt: snapshot.lt }
+        sector.stocks.forEach(({ symbol }) => {
+            cache.set(cacheKey("ticker_snapshot", new URLSearchParams({ ticker: symbol })), {
+                data: priceOnly, fetchedAt: now / 1000 - 3, expiresAt: now / 1000 + 55,
+            })
+        })
+        try {
+            const response = await overview(request("/api/market-overview?sector=" + sector.id))
+            expect(response.status).toBe(200)
+            const body = await response.json()
+            expect(body.constituents).toHaveLength(sector.stocks.length)
+            expect(body.constituents[0]).toMatchObject({ symbol: ticker, price: 105 })
+            expect(body).toMatchObject({ stocks: [], mostActive: [], gainers: [], losers: [], sectorSummary: [] })
+            expect(sends).toHaveLength(0)
+        } finally {
+            cache.clear()
+            original.forEach((value, key) => cache.set(key, value))
+        }
+    })
+
+    test("declares Finazon and handles legacy/modern portfolio, ETF and watchlist quotes", async () => {
+        expect(await (await capabilities()).json()).toMatchObject({ provider: "finazon", quotes: true, history: true })
+        const legacy = await stats(request("/api/market-stats?symbols=VOO&names=0"))
+        expect(await legacy.json()).toEqual({ stats: [{ symbol: "VOO", name: null, price: 105, change: 5, changePct: 5 }] })
+        const modern = await stats(request("/api/market-stats?symbols=VOO,MSFT,BTCUSD&schemaVersion=1"))
+        const body = await modern.json()
+        expect(body.stats).toHaveLength(2)
+        expect(body.metadataBySymbol.VOO).toMatchObject({ source: "Finazon snapshot", asOf: now / 1000 - 2 })
+        expect(body.metadataBySymbol.MSFT).toMatchObject({ source: "Finazon regular-close", price: 105, change: 5 })
+        expect(body.unavailable.BTCUSD.status).toBe("unsupported")
+        expect(sends.filter(url => url.pathname.endsWith("ticker_snapshot"))).toHaveLength(0)
+        expect(sends.filter(url => url.pathname.endsWith("time_series"))).toHaveLength(1)
+        await stats(request("/api/market-stats?symbols=VOO,MSFT&schemaVersion=1"))
+        expect(sends).toHaveLength(1)
+    })
+
+    test("attests the versioned Finazon paths and never dispatches arbitrary routes", async () => {
+        const caps = await capabilities()
+        expect(caps.headers.get("x-finna-market-source")).toBe("finazon-v1")
+        expect(caps.headers.get("cache-control")).toBe("no-store")
+        expect(await caps.json()).toMatchObject({ provider: "finazon", marketSourceVersion: 1, available: true })
+        const quote = await verified(request("/api/market-data/v1/stock?symbol=VOO&provider=schwab",
+            { "X-Finna-Market-Source": "schwab-v1", Authorization: "Bearer ordinary-user" }),
+            { params: Promise.resolve({ route: "stock" }) })
+        expect(quote.headers.get("x-finna-market-source")).toBe("finazon-v1")
+        expect(await quote.json()).toMatchObject({ quote: { "05. price": "105" } })
+        const noNewsFallback = await verified(request("/api/market-data/v1/market-news"),
+            { params: Promise.resolve({ route: "market-news" }) })
+        expect(noNewsFallback.headers.get("x-finna-market-source")).toBe("finazon-v1")
+        const denied = await verified(request("/api/market-data/v1/snaptrade"),
+            { params: Promise.resolve({ route: "snaptrade" }) })
+        expect(denied.status).toBe(404)
+        expect(sends.every(url => url.hostname === "api.finazon.io")).toBe(true)
+    })
+
+    test("keeps the stock DTO, admitted search and scoped overview with honest absent rankings", async () => {
+        const response = await stock(request("/api/stock?symbol=" + ticker))
+        expect(await response.json()).toMatchObject({ quote: { "05. price": "105" }, stats: { high52: 120, low52: 50 },
+            marketData: { asOf: new Date(now - 2000).toISOString(), isStale: false } })
+        const found = await search(request("/api/stock-search?keywords=VOO"))
+        expect((await found.json())[0]).toMatchObject({ "1. symbol": "VOO", "4. region": "United States" })
+        const data = await overview(request("/api/market-overview?sector=" + SECTOR_UNIVERSE[0].id))
+        const sector = await data.json()
+        expect(sector).toMatchObject({ mostActive: [], gainers: [], losers: [] })
+        expect(sector.stocks).toContainEqual(expect.objectContaining({ symbol: ticker, volume: 123 }))
+    })
+
+    test("uses Finazon for candles, batched history and sparklines and ignores provider injection", async () => {
+        const series = await candles(request("/api/candles?range=1M&symbol=VOO&provider=schwab", { "X-Market-Provider": "schwab" }))
+        expect(await series.json()).toMatchObject({ symbol: "VOO", range: "1M", points: [{ c: 99 }, { c: 100 }] })
+        const response = await history(request("/api/history-batch?range=1M&symbols=VOO,BTCUSD"))
+        const wire = await response.json()
+        expect(wire.results.VOO).toMatchObject({ complete: true, source: "Finazon", points: [{ c: 99 }, { c: 100 }] })
+        expect(wire.unavailable.BTCUSD.status).toBe("unsupported")
+        expect(await (await sparklines(request("/api/sparklines?symbols=VOO"))).json()).toEqual({ sparklines: { VOO: [99, 100] } })
+        expect(sends.every(url => url.hostname === "api.finazon.io")).toBe(true)
+        expect(sends.every(url => url.searchParams.get("apikey") === null)).toBe(true)
+        expect(sends.filter(url => url.searchParams.get("interval") === "1d")
+            .every(url => url.searchParams.get("adjust") === "splits")).toBe(true)
+    })
+
+    test("unsupported rankings, external dividends and crypto history use unavailable states", async () => {
+        const before = sends.length
+        expect((await movers()).status).toBe(503)
+        expect((await screener(request("/api/screener?preset=gainers"))).status).toBe(503)
+        expect((await dividends(request("/api/dividends?symbols=VOO"))).status).toBe(503)
+        expect((await candles(request("/api/candles?range=1M&symbol=BTCUSD"))).status).toBe(503)
+        expect((await candles(request("/api/candles?range=1M&symbol=UNKNOWN"))).status).toBe(503)
+        expect(sends).toHaveLength(before)
+        expect((await news(request("/api/news?symbol=VOO"))).status).toBe(200)
+        expect((await marketNews()).status).toBe(200)
+    })
+
+    test("protects catalog ingestion and fails closed if the shared migration is unavailable", async () => {
+        const before = sends.length
+        expect((await warm(request("/api/cron/warm-market?page=0", { Authorization: "Bearer ordinary-user" }))).status).toBe(401)
+        expect(await (await warm(request("/api/cron/warm-market?page=0", { Authorization: "Bearer fixture-cron" }))).json())
+            .toEqual({ written: 1, nextPage: 1 })
+        const afterWarm = sends.length
+        expect(afterWarm).toBe(before + 1)
+        denyDatabase = true
+        try {
+            expect((await stats(request("/api/market-stats?symbols=VOO"))).status).toBe(503)
+            expect((await candles(request("/api/candles?symbol=VOO"))).status).toBe(503)
+            expect(sends).toHaveLength(afterWarm)
+        } finally { denyDatabase = false }
+    })
+
+    test("dated minute bars never infer previous close from an early or missing session", () => {
+        expect(minuteObservation(minute, now)?.previousClose).toBe(100)
+        expect(minuteObservation({ data: minute.data.slice(1) }, now)?.previousClose).toBeNull()
+        expect(minuteObservation({ data: [ohlc(date("2026-11-16T17:59:00Z"), 110), ...minute.data.slice(1)] }, now)?.previousClose).toBeNull()
+    })
+})

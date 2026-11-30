@@ -1,118 +1,83 @@
-import { NextResponse } from "next/server";
-import { isAlpacaConfigured, snapshotChange, snapshotPrice, stockSnapshots } from "@/lib/alpaca";
-import { SECTOR_UNIVERSE as SECTORS } from "@/lib/investing/catalog";
+import { NextRequest, NextResponse } from "next/server"
+import { fetchDisplayQuotes, fetchQuotes } from "@/lib/quotes"
+import { SECTOR_UNIVERSE as SECTORS } from "@/lib/investing/catalog"
+import { marketError } from "@/lib/market-provider/route-response"
 
-// Sector overview: one batched Alpaca snapshot call for the whole universe.
-// Symbols Alpaca has no snapshot for are dropped rather than shown at zero, so
-// a sector's average only ever averages real quotes.
-
-export const revalidate = 60;
-
+export const dynamic = "force-dynamic"
 
 export interface StockQuote {
-    symbol: string;
-    name: string;
-    sector: string;
-    sectorColor: string;
-    price: number;
-    change: number;
-    changesPercentage: number;
-    /** Shares traded today on IEX, the one venue this feed sees. */
-    volume: number;
-    high: number;
-    low: number;
-    open: number;
-    previousClose: number;
-    logo: string;
+    symbol: string
+    name: string
+    sector: string
+    sectorColor: string
+    price: number
+    change: number
+    changesPercentage: number
+    volume: number
+    high: number
+    low: number
+    open: number
+    previousClose: number
+    logo: string
 }
 
 export interface SectorSummary {
-    id: string;
-    name: string;
-    color: string;
-    avgChange: number;
-    stockCount: number;
+    id: string
+    name: string
+    color: string
+    avgChange: number
+    stockCount: number
 }
 
-export async function GET() {
-    if (!isAlpacaConfigured) {
-        return NextResponse.json({ error: "Market data is not configured." }, { status: 503 });
-    }
+const session = new Intl.DateTimeFormat("en-CA", { timeZone: "America/New_York", dateStyle: "short" })
 
+export async function GET(request: NextRequest) {
+    const sectorID = request.nextUrl.searchParams.get("sector")
+    const sectors = sectorID ? SECTORS.filter(sector => sector.id === sectorID) : SECTORS
+    if (!sectors.length) return NextResponse.json({ error: "Unknown sector." }, { status: 400 })
+    const instruments = sectors.flatMap(sector => sector.stocks.map(stock => ({ ...stock, sector })))
     try {
-        const allSymbols = SECTORS.flatMap(sector =>
-            sector.stocks.map(stock => ({
-                ...stock,
-                sector: sector.name,
-                sectorColor: sector.color,
-            }))
-        );
-
-        // One batched snapshot call covers all 105 symbols; individual quotes
-        // per symbol would be 105 requests for one page.
-        const snapshots = await stockSnapshots(allSymbols.map((s) => s.symbol), 120);
-
-        const stocks: StockQuote[] = allSymbols.flatMap(({ symbol, name, sector, sectorColor }) => {
-            const snapshot = snapshots[symbol];
-            const price = snapshotPrice(snapshot);
-            if (price === null) return [];
-            const move = snapshotChange(snapshot);
-            const previousClose = snapshot?.prevDailyBar?.c;
-            return [{
-                symbol,
-                name,
-                sector,
-                sectorColor,
-                price,
-                change: move?.change ?? 0,
-                changesPercentage: move?.changePct ?? 0,
-                volume: snapshot?.dailyBar?.v ?? 0,
-                high: snapshot?.dailyBar?.h ?? price,
-                low: snapshot?.dailyBar?.l ?? price,
-                open: snapshot?.dailyBar?.o ?? price,
-                previousClose: typeof previousClose === "number" && previousClose > 0 ? previousClose : price,
-                // Logos came from a vendor image CDN that went with the rest of
-                // them; the client falls back to its own mark on an empty string.
-                logo: "",
-            } as StockQuote];
-        });
-
-        const gainers = [...stocks]
-            .filter(s => s.changesPercentage > 0)
-            .sort((a, b) => b.changesPercentage - a.changesPercentage)
-            .slice(0, 10);
-
-        const losers = [...stocks]
-            .filter(s => s.changesPercentage < 0)
-            .sort((a, b) => a.changesPercentage - b.changesPercentage)
-            .slice(0, 10);
-
-        // By shares traded, which is what "most active" means. This used to
-        // sort by absolute percentage move, so the card the app labelled
-        // "Most Active" with the blurb "the most-traded stocks on the market
-        // right now" was a third movers list and the blurb was false on both
-        // halves. The volume is IEX's alone — one venue, well below the
-        // consolidated tape — and the app's copy says so.
-        const mostActive = [...stocks]
-            .sort((a, b) => b.volume - a.volume)
-            .slice(0, 10);
-
-        const sectorSummary: SectorSummary[] = SECTORS.map(sector => {
-            const sectorStocks = stocks.filter(s => s.sector === sector.name);
-            const avgChange = sectorStocks.length
-                ? sectorStocks.reduce((acc, s) => acc + s.changesPercentage, 0) / sectorStocks.length
-                : 0;
-            return {
-                id: sector.id,
-                name: sector.name,
-                color: sector.color,
-                avgChange: parseFloat(avgChange.toFixed(2)),
-                stockCount: sectorStocks.length,
-            };
-        });
-
-        return NextResponse.json({ stocks, gainers, losers, mostActive, sectorSummary, timestamp: Date.now() });
-    } catch (err: any) {
-        return NextResponse.json({ error: err.message || "Failed to fetch market data." }, { status: 500 });
-    }
+        const symbols = [...new Set(instruments.map(stock => stock.symbol))]
+        // Keep Discover cache-only. A sector uses the inexpensive display price
+        // budget for cold members and reserves observed quotes for rankings.
+        const display = sectorID ? await fetchDisplayQuotes(symbols) : null
+        const { quotes } = display ?? await fetchQuotes(symbols, "none")
+        const constituents = sectorID ? instruments.map(({ symbol, name, sector }) => {
+            const quote = quotes.get(symbol)
+            return { symbol, name, sector: sector.name, logo: "",
+                price: quote && !quote.isStale && Number.isFinite(quote.price) && quote.price > 0
+                    ? quote.price : display?.prices.get(symbol)?.price ?? null }
+        }) : undefined
+        const observed: number[] = []
+        const bases = new Set<string>()
+        const stocks: StockQuote[] = instruments.flatMap(({ symbol, name, sector }) => {
+            const quote = quotes.get(symbol)
+            if (!quote || quote.isStale || quote.change === null || quote.changePct === null) return []
+            const { volume, high, low, open, previousClose } = quote.reading.observation
+            if (volume === null || high === null || low === null || open === null || previousClose === null) return []
+            observed.push(Date.parse(quote.asOf))
+            bases.add(quote.reading.basis)
+            return [{ symbol, name, sector: sector.name, sectorColor: sector.color, price: quote.price,
+                change: quote.change, changesPercentage: quote.changePct, volume, high, low, open, previousClose, logo: "" }]
+        })
+        const earliest = observed.length ? Math.min(...observed) : 0
+        const latest = observed.length ? Math.max(...observed) : 0
+        // Keep partial constituents usable. Never rank the incomplete universe
+        // or combine observations from different exchange sessions.
+        const rankable = sectorID === null && stocks.length === instruments.length
+            && bases.size === 1 && session.format(earliest) === session.format(latest) && latest - earliest <= 5 * 60_000
+        const gainers = rankable ? stocks.filter(row => row.changesPercentage > 0)
+            .sort((a, b) => b.changesPercentage - a.changesPercentage).slice(0, 10) : []
+        const losers = rankable ? stocks.filter(row => row.changesPercentage < 0)
+            .sort((a, b) => a.changesPercentage - b.changesPercentage).slice(0, 10) : []
+        const mostActive = rankable ? [...stocks].sort((a, b) => b.volume - a.volume).slice(0, 10) : []
+        const sectorSummary: SectorSummary[] = sectors.flatMap(sector => {
+            const rows = stocks.filter(stock => stock.sector === sector.name)
+            if (rows.length !== sector.stocks.length) return []
+            const avgChange = rows.reduce((sum, row) => sum + row.changesPercentage, 0) / rows.length
+            return [{ id: sector.id, name: sector.name, color: sector.color, avgChange: Number(avgChange.toFixed(2)), stockCount: rows.length }]
+        })
+        return NextResponse.json({ stocks, gainers, losers, mostActive, sectorSummary, timestamp: earliest, ...(constituents ? { constituents } : {}) },
+            { headers: { "Cache-Control": "no-store" } })
+    } catch (error) { return marketError(error, "Market overview data is unavailable.") }
 }

@@ -50,7 +50,7 @@
  *    newest filing winning, exactly as /api/statements does.
  */
 
-import { cikFor, secJson, type SecResult } from "@/lib/sec"
+import { cikFor, secJson, type SecResult } from "../sec"
 
 /** Shared with /api/statements so both routes hit one cached document. */
 export const FACTS_REVALIDATE = 86400

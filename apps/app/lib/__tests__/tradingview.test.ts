@@ -16,7 +16,7 @@ it("configures official displays without allowing chart symbol changes to mismat
     expect(widgetConfiguration("chart", false, "AAPL")).toMatchObject({ theme: "light" })
     for (const file of Object.values(TRADINGVIEW_SCRIPTS)) expect(file).toMatch(/^embed-widget-[a-z-]+\.js$/)
 })
-it("the website never calls the shared Alpaca-backed APIs in TradingView mode", async () => {
+it("the website never calls the shared market APIs in TradingView mode", async () => {
     const requests = [marketOverview(), marketStats(["AAPL"]), stockDetail("AAPL"), candles("AAPL", "1D"), searchSymbols("Apple"), sparklines(["AAPL"]), screener(), marketNews(), symbolNews("AAPL"), financials("AAPL"), statements("AAPL")]
     for (const request of requests) await expect(request).rejects.toThrow("TradingView")
     expect(api.get).not.toHaveBeenCalled()

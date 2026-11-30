@@ -28,7 +28,7 @@ function OriginalSectorPage({ sectorId }: { sectorId: string }) {
 
     useEffect(() => {
         let active = true
-        marketOverview()
+        marketOverview(sectorId)
             .then((data) => active && setOverview(data))
             .catch(() => active && setFailed(true))
         return () => {
