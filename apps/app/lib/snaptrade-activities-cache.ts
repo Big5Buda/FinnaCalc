@@ -75,7 +75,7 @@ export class ActivitiesMemory {
                     const endDate=new Date(this.clock()*1000).toISOString().slice(0,10)
                     const normalized=await scanActivities(async(offset,end)=>{this.assertBound(context,a,key);const value=await load(offset,end);this.assertBound(context,a,key);return value},endDate)
                     await afterAcquisition();this.assertBound(context,a,key)
-                    const at=this.clock();const dates=normalized.rows.flatMap(r=>r.date?[r.date]:[]).sort()
+                    const at=this.clock();const dates=normalized.rows.flatMap(r=>r.date&&r.date<=endDate?[r.date]:[]).sort()
                     const value:ActivitiesSnapshot={schemaVersion:1,accountId:a.accountId,connectionId:a.connectionId,scope:{kind:'account',countedConnectionId:a.countedConnectionId},revision:randomUUID(),status:a.connectionState!=='enabled'?'stale':normalized.unresolvedCount?'partial':'ready',fetchedAt:at,expiresAt:at+86400,providerAsOf:null,connectionState:a.connectionState,coverage:{requestedStart:null,requestedEnd:endDate,earliestObserved:dates[0]??null,latestObserved:dates.at(-1)??null,paginationComplete:true,lifetimeComplete:false,periodCompleteness:normalized.unresolvedCount?'incomplete':'providerAvailableOnly',unresolvedCount:normalized.unresolvedCount,reasons:normalized.reasons},rows:normalized.rows,totalsByCurrency:normalized.totalsByCurrency}
                     if(a.connectionState!=='enabled')value.coverage.reasons.push('Connection is disabled or its freshness is unknown.')
                     this.assertBound(context,a,key);this.remember(key,a.owner,value);return value

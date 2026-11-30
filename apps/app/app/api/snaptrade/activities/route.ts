@@ -35,6 +35,9 @@ export async function GET(req:NextRequest){
             if(typeof connectionId!=='string'||!connection||!account||(scope.countedConnectionId&&scope.countedConnectionId!==connectionId)){
                 activitiesMemory.invalidate(owner);throw new ActivitiesHTTPError(404,'brokerage_account_unavailable')
             }
+            if(account.sync_status?.transactions?.initial_sync_completed===false){
+                activitiesMemory.invalidate(owner);throw new ActivitiesHTTPError(503,'activities_initial_sync_pending')
+            }
             const state=connection.disabled===true?'disabled':connection.disabled===false?'enabled':'unknown'
             // HMAC hides credential material. This is an observed authorization/session
             // fingerprint, NOT a database generation or a distributed revocation claim.

@@ -1,16 +1,36 @@
 import {afterEach,beforeEach,describe,it,expect,vi}from'vitest'
 import {NextRequest}from'next/server'
-const f=vi.hoisted(()=>({user:'test-owner',accountId:'11111111-1111-4111-8111-111111111111',connectionId:'22222222-2222-4222-8222-222222222222',session:{userId:'fake-provider-user',userSecret:'fake-secret',clientId:'fake-client'},denied:0,owned:true,connectionDisabled:false,page:vi.fn(),auth:vi.fn(),accountAuth:vi.fn()}))
+const f=vi.hoisted(()=>({user:'test-owner',accountId:'11111111-1111-4111-8111-111111111111',connectionId:'22222222-2222-4222-8222-222222222222',session:{userId:'fake-provider-user',userSecret:'fake-secret',clientId:'fake-client'},denied:0,owned:true,connectionDisabled:false,initialSync:true,page:vi.fn(),auth:vi.fn(),accountAuth:vi.fn()}))
 vi.mock('@/lib/supabase-auth',()=>({verifiedAppUserId:async(req:NextRequest)=>(req.headers.get("x-test-owner")??f.user)||null}))
 vi.mock('@/lib/snaptrade-session',()=>({loadSession:async()=>f.session}))
 vi.mock('@/lib/snaptrade-access',()=>({wantsCountedScope:()=>true,brokerageReadScope:async()=>f.denied?{denied:new Response('',{status:f.denied})}:{countedConnectionId:f.connectionId}}))
-vi.mock('@/lib/snaptrade',()=>({isSnapTradeConfigured:true,snapTradeKeyNamespace:()=> 'original',getSnapTrade:()=>({connections:{listBrokerageAuthorizations:async()=>{await f.auth();return{data:[{id:f.connectionId,disabled:f.connectionDisabled,type:'read'}]}}},accountInformation:{listUserAccounts:async()=>{await f.accountAuth();return{data:f.owned?[{id:f.accountId,brokerage_authorization:f.connectionId}]:[]}},getAccountActivities:f.page}})}))
+vi.mock('@/lib/snaptrade',()=>({isSnapTradeConfigured:true,snapTradeKeyNamespace:()=> 'original',getSnapTrade:()=>({connections:{listBrokerageAuthorizations:async()=>{await f.auth();return{data:[{id:f.connectionId,disabled:f.connectionDisabled,type:'read'}]}}},accountInformation:{listUserAccounts:async()=>{await f.accountAuth();return{data:f.owned?[{id:f.accountId,brokerage_authorization:f.connectionId,sync_status:{transactions:{initial_sync_completed:f.initialSync}}}]:[]}},getAccountActivities:f.page}})}))
 import {GET}from'../route'
 import {activitiesMemory}from'@/lib/snaptrade-activities-cache'
 const request=(extra='')=>new NextRequest('https://example.invalid/api/snaptrade/activities?accountId='+f.accountId+'&scope=counted&schemaVersion=1'+extra)
 describe('authenticated private activities endpoint',()=>{
  afterEach(()=>vi.useRealTimers())
- beforeEach(()=>{activitiesMemory.invalidate('test-owner');f.user='test-owner';f.owned=true;f.denied=0;f.connectionDisabled=false;f.session={userId:'fake-provider-user',userSecret:'fake-secret',clientId:'fake-client'};f.connectionId='22222222-2222-4222-8222-222222222222';f.page.mockReset();f.auth.mockReset();f.accountAuth.mockReset();f.page.mockResolvedValue({data:{data:[{id:'d',type:'DIVIDEND',amount:'3.25',currency:{code:'USD'},trade_date:'2026-11-01'}],pagination:{offset:0,limit:1000,total:1}}})})
+ beforeEach(()=>{activitiesMemory.invalidate('test-owner');f.user='test-owner';f.owned=true;f.denied=0;f.connectionDisabled=false;f.initialSync=true;f.session={userId:'fake-provider-user',userSecret:'fake-secret',clientId:'fake-client'};f.connectionId='22222222-2222-4222-8222-222222222222';f.page.mockReset();f.auth.mockReset();f.accountAuth.mockReset();f.page.mockResolvedValue({data:{data:[{id:'d',type:'DIVIDEND',amount:'3.25',currency:{code:'USD'},trade_date:'2026-11-01'}],pagination:{offset:0,limit:1000,total:1}}})})
+ it('does not query or cache activity while the mapped account is still initially syncing',async()=>{
+  f.initialSync=false
+  const pending=await GET(request())
+  expect(pending.status).toBe(503)
+  expect(await pending.json()).toMatchObject({code:'activities_initial_sync_pending'})
+  expect(f.page).not.toHaveBeenCalled()
+  f.initialSync=true
+  expect((await GET(request())).status).toBe(200)
+  expect(f.page).toHaveBeenCalledTimes(1)
+ })
+ it('reports future signed evidence as partial without corrupting observed coverage dates',async()=>{
+  vi.useFakeTimers({toFake:['Date']});vi.setSystemTime(new Date('2026-11-13T12:00:00Z'))
+  const row={type:'DIVIDEND',currency:{code:'USD'}}
+  f.page.mockResolvedValue({data:{data:[{...row,id:'future',amount:'-0.25',trade_date:'2026-11-14'},
+   {...row,id:'cash',amount:'3.25',trade_date:'2026-11-12'}],pagination:{offset:0,limit:1000,total:2}}})
+  const body=await (await GET(request())).json()
+  expect(body).toMatchObject({status:'partial',coverage:{latestObserved:'2026-11-12',unresolvedCount:1},
+   totalsByCurrency:{USD:{received:null,includedCount:1}}})
+  expect(body.rows[0]).toMatchObject({id:'future',amount:'-0.25',includedInReceived:false})
+ })
  it('checks current authorization before warm cache response and never public-caches',async()=>{const one=await GET(request());expect(one.status).toBe(200);expect(one.headers.get('Cache-Control')).toBe('private, no-store');const a=await one.json();expect(a.totalsByCurrency.USD).toEqual({received:'3.25',includedCount:1});expect(a.coverage.lifetimeComplete).toBe(false);expect(JSON.stringify(a)).not.toContain('fake-secret');const count=f.auth.mock.calls.length;expect(count).toBe(2);expect(f.accountAuth).toHaveBeenCalledTimes(2);await GET(request());expect(f.auth.mock.calls.length-count).toBe(1);expect(f.auth.mock.calls.length).toBeGreaterThan(count);expect(f.page).toHaveBeenCalledTimes(1);f.owned=false;expect((await GET(request())).status).toBe(404);expect(f.page).toHaveBeenCalledTimes(1)})
  it('fails closed on paid scope outage/denial including warm response',async()=>{await GET(request());f.denied=503;expect((await GET(request())).status).toBe(503);f.denied=403;expect((await GET(request())).status).toBe(403);expect(f.page).toHaveBeenCalledTimes(1)})
  it('rejects anonymous, invalid, and unsupported filtering without provider calls',async()=>{f.user='';expect((await GET(request())).status).toBe(401);f.user='test-owner';expect((await GET(request('&startDate=2000-01-01'))).status).toBe(400);expect(f.page).not.toHaveBeenCalled()})
