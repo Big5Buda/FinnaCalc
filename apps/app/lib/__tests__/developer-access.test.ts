@@ -18,6 +18,8 @@ import { GET } from "../../app/api/access/developer/route"
 beforeEach(() => {
     vi.resetAllMocks(); m.user = OWNER
     vi.stubEnv("FINNACALC_DEVELOPER_INVESTING_USER_IDS", OWNER)
+    vi.stubEnv("FINNACALC_DEVELOPER_BANK_USER_IDS", "")
+    vi.stubEnv("FINNACALC_DEVELOPER_AI_USER_IDS", "")
     m.apple.mockResolvedValue([]); m.stripe.mockResolvedValue(null)
     m.links.mockResolvedValue({ data: [{ id: "first", type: "read" }] }); m.login.mockResolvedValue({ data: { redirectURI: "https://fixture.invalid/portal" } })
 })
@@ -26,7 +28,7 @@ it("authorizes only the exact verified configured UUID without billing reads or 
     expect(await paidFeatureError(OWNER, "investing")).toBeNull()
     expect(m.apple).not.toHaveBeenCalled(); expect(m.stripe).not.toHaveBeenCalled()
     const res = await GET(new NextRequest("https://test.invalid/api/access/developer"))
-    expect(await res.json()).toEqual({ investingDeveloperAccess: true, unlimitedBrokerageConnections: true, finnaBotPersonalContextDeveloperAccess: false })
+    expect(await res.json()).toEqual({ bankingDeveloperAccess: false, investingDeveloperAccess: true, unlimitedBrokerageConnections: true, finnaBotPersonalContextDeveloperAccess: false })
     expect(res.headers.get("Cache-Control")).toBe("private, no-store")
     expect(res.headers.get("Vary")).toBe("Authorization")
 })
@@ -37,7 +39,20 @@ it("leaves budgeting and ordinary free investing policy unchanged", async () => 
 it("does not grant another verified user through a query parameter, body-like field or debug header", async () => {
     m.user = OTHER
     const req = new NextRequest(`https://test.invalid/api/access/developer?userId=${OWNER}&developer=true`, { headers: { "X-Developer": "true", "X-User-Id": OWNER } })
-    expect(await (await GET(req)).json()).toEqual({ investingDeveloperAccess: false, unlimitedBrokerageConnections: false, finnaBotPersonalContextDeveloperAccess: false })
+    expect(await (await GET(req)).json()).toEqual({ bankingDeveloperAccess: false, investingDeveloperAccess: false, unlimitedBrokerageConnections: false, finnaBotPersonalContextDeveloperAccess: false })
+})
+it("reports banking access only for the verified bank allowlist owner", async () => {
+    const req = new NextRequest("https://test.invalid/api/access/developer")
+    vi.stubEnv("FINNACALC_DEVELOPER_BANK_USER_IDS", OTHER)
+    expect(await (await GET(req)).json()).toEqual({
+        bankingDeveloperAccess: false, investingDeveloperAccess: true,
+        unlimitedBrokerageConnections: true, finnaBotPersonalContextDeveloperAccess: false,
+    })
+    m.user = OTHER
+    expect(await (await GET(req)).json()).toEqual({
+        bankingDeveloperAccess: true, investingDeveloperAccess: false,
+        unlimitedBrokerageConnections: false, finnaBotPersonalContextDeveloperAccess: false,
+    })
 })
 it("requires verified authentication even if the request claims the allowlisted UUID", async () => {
     m.user = null
@@ -56,7 +71,7 @@ it("accepts canonical UUID case/whitespace and rechecks configuration without ca
     expect(developerInvestingAccess("owner@example.com")).toBe(false)
     vi.stubEnv("FINNACALC_DEVELOPER_INVESTING_USER_IDS", "")
     expect(developerInvestingAccess(OWNER)).toBe(false)
-    expect(await (await GET(new NextRequest("https://test.invalid/api/access/developer"))).json()).toEqual({ investingDeveloperAccess: false, unlimitedBrokerageConnections: false, finnaBotPersonalContextDeveloperAccess: false })
+    expect(await (await GET(new NextRequest("https://test.invalid/api/access/developer"))).json()).toEqual({ bankingDeveloperAccess: false, investingDeveloperAccess: false, unlimitedBrokerageConnections: false, finnaBotPersonalContextDeveloperAccess: false })
 })
 it("preserves verified paid access for ordinary users", async () => {
     m.stripe.mockResolvedValue({ tier: "trader", status: "active", current_period_end: "2100-01-01T00:00:00Z" })
