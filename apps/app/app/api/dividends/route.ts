@@ -1,49 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
-import { cashDividends, isAlpacaConfigured } from "@/lib/alpaca";
+import { announcedDividends } from "@/lib/market-provider/supplemental";
+import { marketError, marketSymbolsParameter } from "@/lib/market-provider/route-response";
 
-/**
- * Dividends actually paid, and dividends already declared, for a set of
- * holdings.
- *
- * WHY THIS ROUTE EXISTS AT ALL
- * ----------------------------
- * The Dividends card in Portfolio Analysis has never had data. Its only input
- * was a yield percentage that /api/stock hardcodes to null, so the card told
- * an investor holding SCHD, KO and JEPI that none of their holdings pays a
- * dividend, and its "upcoming" list was one row per paying holding with the
- * literal words "About every 3 months" and an annual figure divided by four.
- * There were no dates anywhere in the product.
- *
- * WHY ALPACA AND NOT THE SEC
- * --------------------------
- * The SEC's XBRL data does carry dividend amounts, and plenty of them: KO has
- * 94 quarters of CommonStockDividendsPerShareDeclared. But every point is
- * stamped with a FISCAL PERIOD, not a payment date. It can tell you a company
- * paid $0.39 during the quarter ending 2018-09-28; it cannot tell you the day
- * it went ex, or the day the cash arrived. A calendar needs dates, so SEC data
- * can total a year and cannot place a single dot.
- *
- * Alpaca's corporate actions carry ex_date, record_date and payable_date
- * alongside the rate, and a window whose end is in the future returns
- * dividends that have been declared but not yet paid. That is both halves the
- * card wants, from credentials this backend already holds.
- *
- * WHAT IT STILL CANNOT DO, so the app does not pretend otherwise:
- *  • Nothing is forecast. A dividend appears here only once the company has
- *    declared it. "Four more like the last one" is a guess about a decision a
- *    board has not made, and it is not made here.
- *  • The amount is per share as of the ex date. Multiplying by today's share
- *    count is the app's business, and it is only right for shares held on that
- *    date, which is why the client labels a past payment as an estimate unless
- *    the holding predates it.
- *  • Coverage is whatever Alpaca knows. A symbol with no rows is absent, and
- *    absent means unknown, never "pays nothing".
- */
+export const dynamic = "force-dynamic";
 
-export const revalidate = 21600;
-export const maxDuration = 30;
-
-/** Far more than a real portfolio, and an abuse ceiling rather than a limit. */
 const MAX_SYMBOLS = 60;
 
 /** How far back the paid history reaches. */
@@ -57,29 +17,16 @@ const LOOKBACK_DAYS = 400;
 const LOOKAHEAD_DAYS = 120;
 
 export async function GET(request: NextRequest) {
-    if (!isAlpacaConfigured) {
-        return NextResponse.json({ error: "Market data is not configured." }, { status: 503 });
-    }
-
-    const asked = (request.nextUrl.searchParams.get("symbols") ?? "")
-        .split(",")
-        .map((s) => s.trim().toUpperCase())
-        .filter(Boolean);
-
-    const unique = [...new Set(asked)];
-    const symbols = unique.slice(0, MAX_SYMBOLS);
-    const truncated = unique.slice(MAX_SYMBOLS);
-
-    if (symbols.length === 0) {
-        return NextResponse.json({ error: "symbols is required." }, { status: 400 });
-    }
+    const selection = marketSymbolsParameter(request.nextUrl.searchParams.get("symbols"), MAX_SYMBOLS);
+    if (!selection?.symbols.length) return NextResponse.json({ error: "symbols is required." }, { status: 400 });
+    const { symbols, truncated } = selection;
 
     const now = Date.now();
     const start = new Date(now - LOOKBACK_DAYS * 86400_000);
     const end = new Date(now + LOOKAHEAD_DAYS * 86400_000);
 
     try {
-        const rows = await cashDividends(symbols, start, end, revalidate);
+        const { rows, source } = await announcedDividends(symbols, start, end);
 
         const today = new Date().toISOString().slice(0, 10);
         const payments = rows
@@ -119,10 +66,10 @@ export async function GET(request: NextRequest) {
             noRecord,
             windowStart: start.toISOString().slice(0, 10),
             windowEnd: end.toISOString().slice(0, 10),
-            source: "Alpaca corporate actions",
+            source,
             ...(truncated.length ? { truncated } : {}),
         });
-    } catch (err: any) {
-        return NextResponse.json({ error: err.message || "Failed to fetch dividends." }, { status: 500 });
+    } catch (error) {
+        return marketError(error, "Announced dividend events are unavailable.");
     }
 }

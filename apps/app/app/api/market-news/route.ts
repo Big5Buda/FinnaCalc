@@ -1,16 +1,10 @@
 import { NextResponse } from "next/server";
-import { news as alpacaNews } from "@/lib/alpaca";
-import { decodeEntities, faviconFor, fetchRssFeed, interleaveBySource, type NewsArticle } from "@/lib/rss";
+import { fetchRssFeed, interleaveBySource } from "@/lib/rss";
 
 // General market news for the discover landing's News row and its "View more"
 // list.
 //
-// Alpaca's news feed replaces Finnhub's here. Sources stay deliberately
-// diverse: any single wire skews toward its own desk, so Alpaca is blended with
-// several public RSS feeds (CNBC, MarketWatch, Seeking Alpha, Investing.com,
-// Yahoo Finance, NPR Business) and interleaved round-robin by source so no
-// outlet saturates the row. Every source is fetched best-effort — any that
-// fails or blocks is skipped.
+// Independent publisher RSS feeds are interleaved by source.
 //
 // The cap is generous because the app has somewhere to put the tail: the row
 // shows the first handful and "View more" opens the lot with a search box over
@@ -27,29 +21,11 @@ const RSS_SOURCES: { name: string; url: string }[] = [
     { name: "NPR Business", url: "https://feeds.npr.org/1006/rss.xml" },
 ];
 
-async function fetchAlpaca(): Promise<NewsArticle[]> {
-    const items = await alpacaNews({ limit: 30 }, revalidate);
-    return items
-        .filter((item) => item.headline && item.url)
-        .map((item) => ({
-            id: String(item.id ?? item.url),
-            headline: decodeEntities(item.headline),
-            source: item.source || "Alpaca",
-            url: item.url,
-            image: faviconFor(item.url) || (item.images?.[0]?.url ?? ""),
-            datetime: Number.isFinite(Date.parse(item.created_at))
-                ? Math.round(Date.parse(item.created_at) / 1000)
-                : null,
-            summary: decodeEntities(item.summary ?? ""),
-        }));
-}
-
 export async function GET() {
-    const [alpaca, ...rss] = await Promise.all([
-        fetchAlpaca(),
+    const rss = await Promise.all([
         ...RSS_SOURCES.map((s) => fetchRssFeed(s.name, s.url, revalidate)),
     ]);
 
-    const articles = interleaveBySource([...rss, alpaca], 90);
+    const articles = interleaveBySource(rss, 90);
     return NextResponse.json({ articles });
 }

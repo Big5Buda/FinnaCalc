@@ -11,9 +11,9 @@ export const metadata: Metadata = {
 
 export default function TermsPage() {
     return (
-        <>
+        <div className="mx-auto w-full max-w-4xl">
             <PageBar back={{ href: "/", label: "Home" }} title="Terms of Service" />
-            <PageBody className="flex max-w-3xl flex-col gap-8">
+            <PageBody className="flex flex-col gap-8">
                 <Section icon={FileText} tint="text-primary" title="Terms of Service Agreement">
                     <P>
                         These Terms of Service govern your use of FinnaCalc&rsquo;s website and services. By
@@ -36,7 +36,7 @@ export default function TermsPage() {
                         items={[
                             "Financial calculators (startup costs, break-even, ROI, loans, pricing, margins, and more)",
                             "Budgeting: income/expense tracking, savings goals with alerts, history snapshots, bank statement import, and optional bank connections via Plaid",
-                            "Investing: optional view-only brokerage connections via SnapTrade for a live portfolio view, order history, portfolio analysis, and investing goals. FinnaCalc does not place, preview, or cancel orders",
+                            "Investing: optional brokerage connections via SnapTrade for portfolio views, order history, analysis, and goals. Where enabled in a supported client, eligible cash accounts can separately authorize user-directed stock and ETF order review and submission",
                             "Investing research: quotes, charts, key stats, screeners, ETFs, company financials, a trade tracker, and market news from third-party data providers",
                             "A guided federal tax estimator with a federal refund estimate (educational; e-filing is not enabled for now and returns are not transmitted)",
                             "FinnaBot, Budget Analysis, and Portfolio Analysis, our AI and analytics tools for finance questions",
@@ -77,15 +77,15 @@ export default function TermsPage() {
                     />
                     <Subsection
                         heading="Market Data Disclaimer"
-                        body="Quotes, charts, statistics, and news are supplied by third-party providers, may be delayed (typically 15 minutes or more), and may contain errors or gaps. Stock and fund prices come from a single exchange feed (IEX, via Alpaca), so figures can differ slightly from official closing prices and from what your brokerage shows, and price history reaches back about five years. A chart labelled as the day shows the most recent regular trading session, so outside market hours it is showing the last session that closed rather than one in progress. Candlestick bars are sized to the window: one minute for a day, five minutes for a week, thirty minutes for a month, daily for a year, and weekly for five years, or daily across five years for a company that listed too recently for weekly bars to say much. A session with too few prints to draw is not drawn at all; the most recent session that can be drawn is shown instead, with its date. Nothing in the app is a recommendation to buy or sell any security. FinnaCalc is not a broker-dealer and does not place, route, or execute trades; any trading happens directly with your own brokerage under its terms."
+                        body="Quotes, charts, statistics, and news come from third-party providers and may be delayed, incomplete, or unavailable for some symbols. The public website displays TradingView embeds with their branding and exchange-specific data restrictions. These displays are not a data feed for FinnaCalc calculations or order execution. The native app uses an equity feed with limited intraday venue coverage. Prices can differ from consolidated market prices and brokerage figures. Available history and update frequency vary by symbol and session. News and regulatory filings come from separate sources. Manual website portfolios use the holdings, costs, prices and dates you enter, are stored in your browser, and do not connect to a brokerage or place orders. Their calculations exclude fees, dividends, cash flows and taxes unless expressly stated. FinnaCalc is not a broker-dealer. Where authenticated trading is separately enabled, FinnaCalc transmits instructions you review and confirm through SnapTrade to your connected brokerage, which handles execution under its terms. Nothing here is a recommendation to buy or sell any security."
                     />
                     <Subsection
                         heading="Investing and Trading Risk"
-                        body="Investing involves risk, including the possible loss of the money you invest. Past performance, whether of a stock, a fund, or your own portfolio as shown in the app, does not predict future results. FinnaCalc cannot and does not promise any return, and cannot refund investment losses. Every trade is your decision, made directly with your brokerage under its own terms. Brokerage connections in FinnaCalc are view-only, and FinnaCalc never holds your money or securities."
+                        body="Investing involves risk, including the possible loss of the money you invest. Past performance, whether of a stock, a fund, or your own portfolio as shown in the app, does not predict future results. FinnaCalc cannot and does not promise any return, and cannot refund investment losses. Every trade is your decision. View-only connections remain available; trading requires separate brokerage permission and is limited to supported cash accounts, securities, and order types. Paper accounts simulate trading and do not trade real money. Quotes, order impact, estimated costs, and fees can change or be incomplete; a market order does not guarantee a price or total cost. Review the brokerage confirmation and order status. FinnaCalc never holds your money or securities."
                     />
                     <Subsection
                         heading="AI-Generated Content"
-                        body="AI features are available only to adults 18 or older and require separate permission to share data with Google. FinnaBot and Budget Analysis responses are generated by an AI model. They can be incomplete or wrong, and are not financial, tax, or legal advice. Verify anything important with a qualified professional."
+                        body="AI features are available only to adults 18 or older and require separate permission to share data with Google. FinnaBot and Budget Analysis responses are generated by an AI model. They can be incomplete or wrong, and are not financial, tax, or legal advice. Where available, FinnaBot can use the selected budget summary with Budgeting Plus, connected portfolio holdings and weights with Investing Plus, or both with FinnaCalc Pro, after AI-sharing permission. Budget Analysis keeps its separate quick and deep reports. Verify anything important with a qualified professional."
                     />
                     <Subsection
                         heading="Tax Estimator"
@@ -122,6 +122,7 @@ export default function TermsPage() {
                 </Section>
 
                 <Section title="Subscriptions and Billing">
+                    <P>Free brokerage connections may be disconnected after 45 days without app activity. For active annual subscribers who acknowledge this policy, bank and brokerage connections may be disconnected after 60 days without app activity to limit unused connections. This does not cancel your subscription or change its renewal. You may reconnect while your plan provides access. Monthly paid connections are not disconnected under the annual inactivity rule. A confirmed annual inactivity disconnection is explained when you return.</P>
                     <P>
                         Paid plans (Budgeting Plus, Investing Plus, FinnaCalc Pro) are auto-renewing
                         subscriptions. Depending on where you subscribe, payment is processed by Apple as an
@@ -204,7 +205,7 @@ export default function TermsPage() {
                     </div>
                 </Section>
             </PageBody>
-        </>
+        </div>
     )
 }
 
@@ -222,9 +223,9 @@ function Section({
     return (
         <Card>
             <CardHeader>
-                <div className="flex items-center gap-2">
-                    {Icon && <Icon className={`h-6 w-6 ${tint ?? "text-foreground"}`} />}
-                    <CardTitle>{title}</CardTitle>
+                <div className="flex items-start gap-3">
+                    {Icon && <Icon className={`mt-0.5 h-6 w-6 shrink-0 ${tint ?? "text-foreground"}`} />}
+                    <CardTitle className="min-w-0 text-xl leading-snug sm:text-2xl">{title}</CardTitle>
                 </div>
             </CardHeader>
             <CardContent>
@@ -235,14 +236,14 @@ function Section({
 }
 
 function P({ children }: { children: React.ReactNode }) {
-    return <p className="text-base text-muted-foreground">{children}</p>
+    return <p className="text-base leading-7 text-muted-foreground">{children}</p>
 }
 
 function Bullets({ items }: { items: string[] }) {
     return (
         <ul className="flex list-disc flex-col gap-2 pl-5">
             {items.map((item) => (
-                <li key={item} className="text-base text-muted-foreground">
+                <li key={item} className="text-base leading-7 text-muted-foreground">
                     {item}
                 </li>
             ))}
@@ -265,7 +266,7 @@ function Callout({ children }: { children: React.ReactNode }) {
 
 function Contact({ label, email }: { label: string; email: string }) {
     return (
-        <p className="text-base text-muted-foreground">
+        <p className="text-base leading-7 text-muted-foreground">
             <strong className="font-bold">{label}</strong>{" "}
             <a href={`mailto:${email}`} className="text-primary">
                 {email}

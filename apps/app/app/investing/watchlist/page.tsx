@@ -10,6 +10,8 @@ import { useWatchlist, DEFAULT_WATCHLIST } from "@/components/providers/watchlis
 import { CompanyLogo } from "@/components/investing/pieces"
 import { Button, Notice } from "@/components/ui/primitives"
 import { PageBar, PageBody } from "@/components/shell/surface"
+import { websiteReview } from "@/lib/website-review"
+import { PublicWatchlist } from "@/components/investing/public-research"
 
 /**
  * The watchlist — symbols the user follows, with a live quote and a sparkline
@@ -17,6 +19,9 @@ import { PageBar, PageBody } from "@/components/shell/surface"
  * localStorage under the app's own key, so it stays on the device.
  */
 export default function WatchlistPage() {
+    return websiteReview.useTradingView ? <PublicWatchlist /> : <OriginalWatchlistPage />
+}
+function OriginalWatchlistPage() {
     const watchlist = useWatchlist()
     const [stats, setStats] = useState<Record<string, MarketStat>>({})
     const [series, setSeries] = useState<Record<string, number[]>>({})
@@ -27,17 +32,10 @@ export default function WatchlistPage() {
     useEffect(() => {
         if (!watchlist.ready || symbols.length === 0) return
         let active = true
-        // market-stats caps at six symbols per call, so a long list is chunked.
-        const chunks: string[][] = []
-        for (let i = 0; i < symbols.length; i += 6) chunks.push(symbols.slice(i, i + 6))
-        Promise.all(chunks.map((chunk) => marketStats(chunk).catch(() => ({ stats: [] }))))
-            .then((responses) => {
+        marketStats(symbols)
+            .then(({ stats }) => {
                 if (!active) return
-                const merged: Record<string, MarketStat> = {}
-                for (const response of responses) {
-                    for (const stat of response.stats) merged[stat.symbol.toUpperCase()] = stat
-                }
-                setStats(merged)
+                setStats(Object.fromEntries(stats.map(stat => [stat.symbol.toUpperCase(), stat])))
             })
             .catch(() => {})
         sparklines(symbols)

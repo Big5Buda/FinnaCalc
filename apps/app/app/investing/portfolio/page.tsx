@@ -28,6 +28,8 @@ import { useAuth } from "@/components/providers/auth-provider"
 import { CompanyLogo } from "@/components/investing/pieces"
 import { Button, Notice, SectionLabel } from "@/components/ui/primitives"
 import { PageBar, PageBody } from "@/components/shell/surface"
+import { websiteReview } from "@/lib/website-review"
+import { ManualPortfolio } from "@/components/investing/manual-portfolio"
 
 /**
  * Portfolio — connect a brokerage through SnapTrade, then the total value, the
@@ -36,7 +38,7 @@ import { PageBar, PageBody } from "@/components/shell/surface"
  *
  * View-only. Every link asks SnapTrade for read access; nothing on this page
  * places, previews or cancels an order. A legacy link that isn't reported as
- * read-only is flagged, with disconnect-and-relink as the way out.
+ * read-only is flagged because this web page cannot repair its permissions.
  *
  * Nothing here is ever placeheld: a value the brokerage hasn't reported and a
  * quote we can't fetch both render as a dash. Holdings the daily sync hasn't
@@ -44,6 +46,9 @@ import { PageBar, PageBody } from "@/components/shell/surface"
  * labelled as such.
  */
 export default function PortfolioPage() {
+    return websiteReview.manualPortfolio ? <ManualPortfolio /> : <BrokeragePortfolioPage />
+}
+function BrokeragePortfolioPage() {
     const { user, loading: authLoading } = useAuth()
     const [data, setData] = useState<AccountsResponse | null>(null)
     const [connections, setConnections] = useState<Connection[]>([])
@@ -179,8 +184,8 @@ export default function PortfolioPage() {
                     <Link href="/sign-in?next=/investing/portfolio" className="font-semibold text-primary">
                         Sign in
                     </Link>{" "}
-                    to connect a brokerage. Links are view-only: FinnaCalc reads your balances, holdings and
-                    order history, and never places or cancels orders.
+                    to connect a brokerage. Connections made on this web page request view-only access to balances, holdings and
+                    order history. This page does not submit or cancel orders.
                 </Notice>
             </Shell>
         )
@@ -395,8 +400,8 @@ function ConnectPanel({
             </div>
 
             <p className="text-xs text-muted-foreground">
-                View only. FinnaCalc reads your balances, holdings and order history; it can&rsquo;t place
-                or cancel orders. Trades happen in your brokerage&rsquo;s own app or site.
+                This web page requests view-only access to balances, holdings and order history. It does not
+                submit or cancel orders. Separately authorized trading is available only where enabled in a supported client.
             </p>
 
             <input

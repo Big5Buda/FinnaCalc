@@ -1,106 +1,53 @@
-import { NextRequest, NextResponse } from "next/server";
-import { asset, isCryptoSymbol } from "@/lib/alpaca";
-import { activeSymbolSet, fetchQuotes } from "@/lib/quotes";
+import { NextRequest, NextResponse } from "next/server"
+import { fetchDisplayQuotes, fetchQuotes } from "@/lib/quotes"
+import { displayPriceRetention } from "@/lib/market-provider/finazon"
+import { marketError, marketSymbolsParameter } from "@/lib/market-provider/route-response"
 
-// Price + day-change for a set of symbols: the Home tab's "Markets today" row,
-// the S&P card, and every holding in a connected portfolio.
-//
-// Why this exists instead of calling /api/stock per symbol: that route also
-// pulls the asset record and a year of bars to render a full stock page, which
-// these callers don't show. Here it's quotes only, every symbol in one Alpaca
-// snapshot call, cached hard. Fifteen minutes stale is fine for an
-// at-a-glance markets row.
-//
-// THE CAP USED TO BE SIX, AND SILENT.
-// -----------------------------------
-// This route was written for a markets row of a handful of tickers, and capped
-// at six with a bare .slice(). Then the portfolio started asking it to price
-// every holding. The app builds that list from a Swift Set, whose iteration
-// order changes between launches, so a seven-holding portfolio lost the quote
-// for a DIFFERENT holding every time the app started, and the page showed a
-// dash beside a real position. From the outside it looked like the data was
-// missing; it was thrown away here, after Alpaca had already returned it.
-//
-// Two lessons are built into what follows. The cap is now high enough for a
-// real portfolio, because Alpaca takes every symbol in a single snapshot call
-// and the old limit bought us nothing. And when it does bite, the response
-// SAYS SO in `truncated` rather than quietly returning a short list that reads
-// like "these symbols have no price".
-
-export const revalidate = 900;
-export const maxDuration = 30;
-
-// Alpaca's snapshots endpoint takes them all at once, so the only per-symbol
-// cost here is the optional name lookup. This is an abuse ceiling, not a
-// provider limit: it is far above any real portfolio.
-const MAX_SYMBOLS = 120;
+export const dynamic = "force-dynamic"
+export const maxDuration = 30
 
 export async function GET(request: NextRequest) {
-    const { searchParams } = new URL(request.url);
-    const asked = (searchParams.get("symbols") ?? "")
-        .split(",")
-        .map((s) => s.trim().toUpperCase())
-        .filter(Boolean);
-
-    // Duplicates would each cost an asset lookup and land on the same key.
-    const unique = [...new Set(asked)];
-    const symbols = unique.slice(0, MAX_SYMBOLS);
-    const truncated = unique.slice(MAX_SYMBOLS);
-
-    if (symbols.length === 0) {
-        return NextResponse.json({ error: "symbols is required." }, { status: 400 });
-    }
-
-    // Names cost one day-cached asset call each, and the portfolio never shows
-    // them: it labels rows with the ticker it already has. `names=0` lets a
-    // caller pricing thirty holdings skip thirty requests it has no use for.
-    const wantNames = searchParams.get("names") !== "0";
-
-    const [quotes, activeSymbols] = await Promise.all([
-        fetchQuotes(symbols, revalidate),
-        activeSymbolSet(900),
-    ]);
-
-    // A symbol whose day move we cannot state is left out of `stats`
-    // entirely, rather than included with changePct: null.
-    //
-    // Not a style choice, a compatibility one. `stats` is decoded into a Swift
-    // array whose changePct was a non-optional Double until this change, and
-    // one null anywhere in the array fails the decode for the WHOLE response,
-    // not just that row. An app already on someone's phone would lose its
-    // markets row and every holding quote the moment a BRK.A turned up. Being
-    // absent is the case every version has always handled: the client draws
-    // the no-value glyph and says nothing about the day.
-    //
-    // Once no build older than this is in use, these can come back as rows
-    // carrying a price with a null move, which is strictly more information.
-    const stats = await Promise.all(
-        symbols
-            .filter((symbol) =>
-                quotes[symbol] && !quotes[symbol].isStale && quotes[symbol].changePct !== null &&
-                (isCryptoSymbol(symbol) || !activeSymbols || activeSymbols.has(symbol))
-            )
-            .map(async (symbol) => {
-                const quote = quotes[symbol];
-                // Names are day-cached asset lookups, and only equities have one.
-                const name =
-                    wantNames && !isCryptoSymbol(symbol)
-                        ? ((await asset(symbol))?.name ?? null)
-                        : null;
-                // `change` rides along because the caller cannot reliably
-                // recover it: deriving a previous close as
-                // price / (1 + changePct / 100) divides by a figure that
-                // approaches zero for a stock that nearly halved. The
-                // subtraction price - change is exact, and the day chart
-                // needs that reference to colour itself against the previous
-                // close rather than against its own first bar.
-                return { symbol, name, price: quote.price, change: quote.change, changePct: quote.changePct };
-            })
-    );
-
-    // Unresolved symbols are simply absent, and the client renders a dash for
-    // them rather than showing a fabricated figure. Anything cut for being over
-    // the ceiling is named separately, because "we did not ask" and "there is no
-    // price" are different facts and only one of them is about the market.
-    return NextResponse.json(truncated.length ? { stats, truncated } : { stats });
+    const params = request.nextUrl.searchParams
+    const wanted = marketSymbolsParameter(params.get("symbols"), 120)
+    if (!wanted?.symbols.length) return NextResponse.json({ error: "symbols is required." }, { status: 400 })
+    try {
+        const modern = params.get("schemaVersion") === "1"
+        const display = modern && params.get("displayPrices") === "1"
+            ? await fetchDisplayQuotes(wanted.symbols) : null
+        const { quotes, admitted } = display ?? await fetchQuotes(wanted.symbols)
+        const stats = []
+        const metadataBySymbol: Record<string, unknown> = Object.create(null)
+        const unavailable: Record<string, { status: string; reason: string }> = Object.create(null)
+        for (const symbol of wanted.symbols) {
+            const quote = quotes.get(symbol)
+            if (!quote || quote.isStale) {
+                const price = display?.prices.get(symbol)
+                if (price && display) {
+                    const name = display.listings.get(symbol)?.name ?? display.knownNames[symbol] ?? null
+                    stats.push({ symbol, price: price.price, change: null, changePct: null, name: params.get("names") === "0" ? null : name })
+                    const stale = price.expiresAt <= Date.now() / 1000
+                    metadataBySymbol[symbol] = { source: "Finazon price", asOf: null,
+                        fetchedAt: price.fetchedAt, expiresAt: price.expiresAt, status: stale ? "stale" : "ok", currency: "USD",
+                        ...(stale ? { staleUntil: price.fetchedAt + displayPriceRetention } : {}),
+                        price: price.price, change: null, changePct: null }
+                    continue
+                }
+                unavailable[symbol] = admitted.has(symbol)
+                    ? { status: "unavailable", reason: "not-current" }
+                    : { status: "unsupported", reason: "outside-equity-reference" }
+                continue
+            }
+            const { reading, price, change, changePct } = quote
+            if (modern || changePct !== null) stats.push({ symbol, price, change, changePct, name: params.get("names") === "0" ? null : quote.name })
+            metadataBySymbol[symbol] = { source: "Finazon " + reading.basis, asOf: Date.parse(quote.asOf) / 1000,
+                fetchedAt: reading.fetchedAt, expiresAt: reading.expiresAt, status: "ok", currency: "USD", price, change, changePct }
+        }
+        if (!modern && !stats.length && Object.values(unavailable).some(row => row.status === "unavailable")) {
+            return NextResponse.json({ error: "Market data is temporarily unavailable." },
+                { status: 503, headers: { "Cache-Control": "no-store" } })
+        }
+        return NextResponse.json({ stats, ...(wanted.truncated.length ? { truncated: wanted.truncated } : {}),
+            ...(modern ? { schemaVersion: 1, metadataBySymbol, unavailable } : {}) },
+            { headers: { "Cache-Control": "no-store" } })
+    } catch (error) { return marketError(error) }
 }

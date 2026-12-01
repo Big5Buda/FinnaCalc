@@ -9,6 +9,8 @@ import { CURATED_ETFS } from "@/lib/investing/catalog"
 import { marketStats, type MarketStat } from "@/lib/investing/market"
 import { CompanyLogo } from "@/components/investing/pieces"
 import { PageBar, PageBody } from "@/components/shell/surface"
+import { websiteReview } from "@/lib/website-review"
+import { PublicEtfs } from "@/components/investing/public-research"
 
 /**
  * Curated ETFs and index funds — an on-ramp, not a catalog of the universe.
@@ -16,21 +18,18 @@ import { PageBar, PageBody } from "@/components/shell/surface"
  * already work for ETF tickers. Ported from ETFListView.swift.
  */
 export default function ETFsPage() {
+    return websiteReview.useTradingView ? <PublicEtfs /> : <OriginalEtfsPage />
+}
+function OriginalEtfsPage() {
     const [stats, setStats] = useState<Record<string, MarketStat>>({})
 
     useEffect(() => {
         let active = true
         const symbols = CURATED_ETFS.map((etf) => etf.symbol)
-        const chunks: string[][] = []
-        for (let i = 0; i < symbols.length; i += 6) chunks.push(symbols.slice(i, i + 6))
-        Promise.all(chunks.map((chunk) => marketStats(chunk).catch(() => ({ stats: [] }))))
-            .then((responses) => {
+        marketStats(symbols)
+            .then(({ stats }) => {
                 if (!active) return
-                const merged: Record<string, MarketStat> = {}
-                for (const response of responses) {
-                    for (const stat of response.stats) merged[stat.symbol.toUpperCase()] = stat
-                }
-                setStats(merged)
+                setStats(Object.fromEntries(stats.map(stat => [stat.symbol.toUpperCase(), stat])))
             })
             .catch(() => {})
         return () => {

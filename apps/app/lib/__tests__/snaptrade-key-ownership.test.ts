@@ -1,9 +1,11 @@
+vi.mock("@/lib/connection-inactivity",()=>({verifiedInactivityPlan:async()=>state.free?"free":"monthly",annualCleanupIO:{},repairConfirmedCleanup:vi.fn()}))
+vi.mock("@/lib/connection-activity", async (original) => ({...await original<typeof import("../connection-activity")>(), connectionLinkGuard: vi.fn().mockResolvedValue(null)}))
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import axios, { AxiosError, AxiosHeaders, type InternalAxiosRequestConfig } from "axios"
 import { createHmac } from "node:crypto"
 import { NextRequest } from "next/server"
 
-type Row = { user_id: string; st_user_id: string; st_user_secret: string; client_id: string | null }
+type Row = { user_id: string; st_user_id: string; st_user_secret: string; client_id: string | null; last_seen_at?: string }
 const state = vi.hoisted(() => ({
     rows: new Map<string, Row>(), writes: vi.fn(), rpc: vi.fn(),
     account: "app-user", dbError: false, free: false,
@@ -17,7 +19,7 @@ vi.mock("@supabase/supabase-js", () => ({ createClient: () => ({
                 data: [...state.rows.values()].find(row => row[column as keyof Row] === value) ?? null,
                 error: state.dbError ? { message: "fixture storage failure" } : null,
             }) }),
-            lt: async () => ({ data: [...state.rows.values()], error: null }),
+            lte: () => ({limit: async () => ({data:[...state.rows.values()],error:null})}),
         }),
         upsert: async (row: Row) => {
             state.writes(row)
@@ -42,7 +44,7 @@ const originalAdapter = axios.defaults.adapter
 let calls: InternalAxiosRequestConfig[]
 let deletionStatus: number
 function seed(clientId: string | null = legacy) {
-    const row = { user_id: state.account, st_user_id: "existing-user", st_user_secret: "fixture-user-secret", client_id: clientId }
+    const row = { user_id: state.account, st_user_id: "existing-user", st_user_secret: "fixture-user-secret", client_id: clientId, last_seen_at:"2020-01-01T00:00:00Z" }
     state.rows.set(state.account, row)
     return row
 }
@@ -185,7 +187,7 @@ describe("SnapTrade key ownership", () => {
         const response = await GET(new NextRequest("https://example.test/api/cron/prune-connections", {
             headers: { authorization: "Bearer fixture-cron" },
         }))
-        expect(await response.json()).toMatchObject({ removed: 1, errors: [] })
+        expect(await response.json()).toMatchObject({ freeRemoved: 1, errors: 0 })
         expectRequestsOwnedBy(clientId)
         expect(state.rpc).toHaveBeenCalledWith("delete_snaptrade_session", {
             p_user_id: state.account, p_client_id: clientId, p_st_user_id: "existing-user",
@@ -197,7 +199,7 @@ describe("SnapTrade key ownership", () => {
         const response = await GET(new NextRequest("https://example.test/api/cron/prune-connections", {
             headers: { authorization: "Bearer fixture-cron" },
         }))
-        expect(await response.json()).toMatchObject({ removed: 0, errors: ["snaptrade app-user"] })
+        expect(await response.json()).toMatchObject({ freeRemoved: 0, errors: 1 })
         expect(calls).toHaveLength(0)
         expect(state.rpc).not.toHaveBeenCalled()
         expect(state.rows.get(state.account)).toEqual(original)
@@ -251,4 +253,50 @@ describe("SnapTrade webhook namespaces", () => {
         seed(); state.dbError = true
         expect((await webhook("fixture-legacy-key")).status).toBe(503)
     })
+})
+
+it("approves only explicitly configured existing credential namespaces without changing registration selection", async () => {
+    const { isTradingKeyApproved, activeSnapTradeClientId } = await import("../snaptrade")
+    vi.stubEnv("SNAPTRADE_TRADING_APPROVED_CLIENT_IDS", "")
+    vi.stubEnv("SNAPTRADE_TRADING_APPROVED_KEY_NAMESPACES", "")
+    expect(isTradingKeyApproved(legacy)).toBe(false); expect(isTradingKeyApproved(active)).toBe(false)
+    vi.stubEnv("SNAPTRADE_TRADING_APPROVED_KEY_NAMESPACES", "original")
+    expect(isTradingKeyApproved(legacy)).toBe(true); expect(isTradingKeyApproved(active)).toBe(false)
+    expect(activeSnapTradeClientId()).toBe(active)
+    vi.stubEnv("SNAPTRADE_TRADING_APPROVED_KEY_NAMESPACES", "next")
+    expect(isTradingKeyApproved(legacy)).toBe(false); expect(isTradingKeyApproved(active)).toBe(true)
+    vi.stubEnv("SNAPTRADE_TRADING_APPROVED_KEY_NAMESPACES", "original,typo")
+    expect(isTradingKeyApproved(legacy)).toBe(false)
+    vi.stubEnv("SNAPTRADE_TRADING_APPROVED_KEY_NAMESPACES", "*")
+    expect(isTradingKeyApproved(legacy)).toBe(false)
+    vi.stubEnv("SNAPTRADE_TRADING_APPROVED_CLIENT_IDS", "arbitrary-client")
+    expect(isTradingKeyApproved("arbitrary-client")).toBe(false)
+    expect(calls).toHaveLength(0)
+})
+it("namespace approval cannot authorize missing or conflicting credentials", async () => {
+    vi.stubEnv("SNAPTRADE_TRADING_APPROVED_KEY_NAMESPACES", "original")
+    vi.stubEnv("SNAPTRADE_CONSUMER_KEY", "")
+    let st = await import("../snaptrade")
+    expect(st.isTradingKeyApproved(legacy)).toBe(false)
+    vi.resetModules(); vi.stubEnv("SNAPTRADE_CONSUMER_KEY", "fixture-original")
+    vi.stubEnv("SNAPTRADE_NEXT_CLIENT_ID", legacy); vi.stubEnv("SNAPTRADE_NEXT_CONSUMER_KEY", "conflicting-fixture")
+    st = await import("../snaptrade")
+    expect(st.isTradingKeyApproved(legacy)).toBe(false)
+    expect(calls).toHaveLength(0)
+})
+
+it("safe namespace labels follow actual stored credential ownership without key cutover", async () => {
+    const { snapTradeKeyNamespace, activeSnapTradeClientId } = await import("../snaptrade")
+    expect(snapTradeKeyNamespace(legacy)).toBe("original")
+    expect(snapTradeKeyNamespace(active)).toBe("next")
+    expect(activeSnapTradeClientId()).toBe(active)
+    expect(() => snapTradeKeyNamespace("unknown-client")).toThrow()
+    expect(calls).toHaveLength(0)
+})
+it("safe namespace classification rejects conflicting credential slots", async () => {
+    vi.stubEnv("SNAPTRADE_NEXT_CLIENT_ID", legacy)
+    vi.stubEnv("SNAPTRADE_NEXT_CONSUMER_KEY", "conflicting-fixture")
+    const { snapTradeKeyNamespace } = await import("../snaptrade")
+    expect(() => snapTradeKeyNamespace(legacy)).toThrow()
+    expect(calls).toHaveLength(0)
 })
