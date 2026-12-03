@@ -24,7 +24,7 @@ export async function previewCandles(provider: EquityMarketData, params: URLSear
     if (!symbol) return null
     const { timeframe, start, rows, adjustment, served } = candleRequest(params, now)
     const series = await provider.candles(symbol, timeframe, start, rows, adjustment)
-    return candleResponse(symbol, served, start, series, false, timeframe)
+    return candleResponse(symbol, served, series, timeframe, now)
 }
 
 export async function previewQuotes(provider: EquityMarketData & {

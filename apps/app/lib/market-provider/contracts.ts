@@ -1,4 +1,4 @@
-export type BarTimeframe = "1Min" | "5Min" | "15Min" | "30Min" | "1Hour" | "1Day" | "1Week"
+export type BarTimeframe = "1Min" | "5Min" | "15Min" | "30Min" | "1Hour" | "1Day" | "1Week" | "1Month"
 export type BarAdjustment = "split" | "all"
 
 export type MarketBar = { t: string; o: number; h: number; l: number; c: number; v: number }

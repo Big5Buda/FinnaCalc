@@ -18,11 +18,24 @@ alter table public.market_endpoint_budget enable row level security;
 alter table public.market_acquisition_cache enable row level security;
 revoke all on public.market_endpoint_budget, public.market_acquisition_cache from public, anon, authenticated;
 
--- Replace the earlier four-argument migration; the default fifth argument
--- also accepts calls from the owner-only preview built against the old shape.
+-- Anonymous market demand only. Keys are the same public request hashes
+-- used by the acquisition cache; no user ID or broker scope enters the queue.
+create table if not exists public.market_acquisition_waiter (
+    endpoint text not null references public.market_endpoint_budget(endpoint),
+    cache_key text not null,
+    priority integer not null,
+    queued_at timestamptz not null,
+    seen_at timestamptz not null,
+    primary key (endpoint, cache_key)
+);
+alter table public.market_acquisition_waiter enable row level security;
+revoke all on public.market_acquisition_waiter from public, anon, authenticated;
+
+-- Optional arguments preserve the older named RPC requests after upgrade.
 drop function if exists public.market_acquire(text,text,uuid,integer);
+drop function if exists public.market_acquire(text,text,uuid,integer,integer);
 create or replace function public.market_acquire(p_endpoint text, p_key text, p_lease uuid,
-    p_limit integer, p_total_limit integer default 24)
+    p_limit integer, p_total_limit integer default 24, p_priority integer default 2)
 returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
 declare
     ceiling integer;
@@ -30,11 +43,17 @@ declare
     budget public.market_endpoint_budget;
     total public.market_endpoint_budget;
     cached public.market_acquisition_cache;
+    retry_at timestamptz;
+    demand_priority integer;
+    waiting public.market_acquisition_waiter;
+    remaining integer;
+    ahead integer;
 begin
     ceiling := case p_endpoint when 'price' then 50 when 'ticker_snapshot' then 1
         when 'time_series' then 20 when 'tickers' then 16 else 0 end;
     if ceiling = 0 or p_limit is null or p_limit < 1 or p_limit > ceiling
        or p_total_limit is null or p_total_limit < 1 or p_total_limit > 87
+       or p_priority is null or p_priority not between 0 and 2
        or p_lease is null or p_key is null or p_key !~ '^[0-9a-f]{64}$' then return '{"status":"denied"}'; end if;
     insert into public.market_endpoint_budget(endpoint) values ('finazon-total') on conflict do nothing;
     select * into total from public.market_endpoint_budget where endpoint = 'finazon-total' for update;
@@ -44,18 +63,45 @@ begin
     delete from public.market_acquisition_cache where endpoint = p_endpoint
        and coalesce(lease_until, '-infinity') <= stamp and coalesce(retain_until, '-infinity') <= stamp;
     select * into cached from public.market_acquisition_cache where endpoint = p_endpoint and cache_key = p_key;
-    if cached.expires_at > stamp then return jsonb_build_object('status','hit','value',cached.value); end if;
+    if cached.expires_at > stamp then
+        delete from public.market_acquisition_waiter where endpoint=p_endpoint and cache_key=p_key;
+        return jsonb_build_object('status','hit','value',cached.value);
+    end if;
     if cached.lease_until > stamp then
         if cached.retain_until > stamp then return jsonb_build_object('status','stale','value',cached.value); end if;
-        return '{"status":"busy"}';
+        return jsonb_build_object('status','busy','retryAt',extract(epoch from cached.lease_until));
     end if;
     select coalesce(array_agg(t), '{}') into budget.calls from unnest(budget.calls) t where t > stamp - interval '60 seconds';
     select coalesce(array_agg(t), '{}') into total.calls from unnest(total.calls) t where t > stamp - interval '60 seconds';
-    if cardinality(budget.calls) >= p_limit or cardinality(total.calls) >= p_total_limit
-       or budget.cooldown_until > stamp or total.cooldown_until > stamp then
-        if cached.retain_until > stamp then return jsonb_build_object('status','stale','value',cached.value); end if;
-        return '{"status":"limited"}';
+    remaining := least(p_limit - cardinality(budget.calls), p_total_limit - cardinality(total.calls));
+    demand_priority := case when p_endpoint='time_series' then p_priority else 2 end;
+    delete from public.market_acquisition_waiter where endpoint=p_endpoint and seen_at < stamp - interval '80 seconds';
+    select * into waiting from public.market_acquisition_waiter where endpoint=p_endpoint and cache_key=p_key;
+    -- Priority only reserves otherwise available capacity. Within a class,
+    -- an existing queued symbol holds its place when another user joins it.
+    select count(*) into ahead from public.market_acquisition_waiter q
+        where q.endpoint=p_endpoint and q.cache_key<>p_key
+        and (q.priority > greatest(demand_priority,waiting.priority)
+             or (q.priority=greatest(demand_priority,waiting.priority) and q.queued_at <= coalesce(waiting.queued_at,stamp)));
+    if remaining <= ahead or budget.cooldown_until > stamp or total.cooldown_until > stamp then
+        if waiting.endpoint is not null or (select count(*) from public.market_acquisition_waiter q where q.endpoint=p_endpoint) < 256 then
+            insert into public.market_acquisition_waiter as q values (p_endpoint,p_key,demand_priority,stamp,stamp)
+                on conflict(endpoint,cache_key) do update set seen_at=excluded.seen_at,
+                priority=greatest(q.priority,excluded.priority);
+        end if;
+        -- Lower demand ceilings can require several credits to expire.
+        retry_at := greatest(stamp + case when remaining > 0 then interval '5 seconds' else interval '0 seconds' end,
+            budget.cooldown_until, total.cooldown_until,
+            (select t + interval '60 seconds' from unnest(budget.calls) t order by t
+                offset greatest(0,cardinality(budget.calls)-p_limit) limit
+                (case when cardinality(budget.calls)>=p_limit then 1 else 0 end)),
+            (select t + interval '60 seconds' from unnest(total.calls) t order by t
+                offset greatest(0,cardinality(total.calls)-p_total_limit) limit
+                (case when cardinality(total.calls)>=p_total_limit then 1 else 0 end)));
+        if cached.retain_until > stamp then return jsonb_build_object('status','stale','value',cached.value,'retryAt',extract(epoch from retry_at)); end if;
+        return jsonb_build_object('status','limited','retryAt',extract(epoch from retry_at));
     end if;
+    delete from public.market_acquisition_waiter where endpoint=p_endpoint and cache_key=p_key;
     update public.market_endpoint_budget set calls = array_append(budget.calls, stamp) where endpoint = p_endpoint;
     update public.market_endpoint_budget set calls = array_append(total.calls, stamp) where endpoint = 'finazon-total';
     insert into public.market_acquisition_cache(endpoint,cache_key,lease,lease_until)
@@ -90,9 +136,9 @@ begin
     return true;
 end $$;
 
-revoke execute on function public.market_acquire(text,text,uuid,integer,integer) from public, anon, authenticated;
+revoke execute on function public.market_acquire(text,text,uuid,integer,integer,integer) from public, anon, authenticated;
 revoke execute on function public.market_finish(text,text,uuid,jsonb,integer,integer,integer) from public, anon, authenticated;
-grant execute on function public.market_acquire(text,text,uuid,integer,integer) to service_role;
+grant execute on function public.market_acquire(text,text,uuid,integer,integer,integer) to service_role;
 grant execute on function public.market_finish(text,text,uuid,jsonb,integer,integer,integer) to service_role;
 
 -- Batched read-through lookup never consumes upstream budget. A caller may

@@ -5,14 +5,14 @@ const defaults = { price: 8, ticker_snapshot: 1, time_series: 4, tickers: 16 } a
 const ceilings = { price: 50, ticker_snapshot: 1, time_series: 20, tickers: 16 } as const
 const totalCeiling = Object.values(ceilings).reduce<number>((sum, value) => sum + value, 0)
 export type Endpoint = keyof typeof ceilings
-export type Acquired = { data: unknown; fetchedAt?: number; expiresAt?: number }
+export type Acquired = { data: unknown; fetchedAt?: number; expiresAt?: number; retryAt?: number }
 type Value = Acquired
-type Claim = { status: string; value?: Value | null }
+type Claim = { status: string; value?: Value | null; retryAt?: number }
 type Load = { value: Value; negative?: boolean }
 type RPC = (name: string, args: Record<string, unknown>) => Promise<unknown>
 
 export class MarketUnavailable extends Error {
-    constructor(public readonly reason: "configuration" | "capacity" | "upstream" | "unsupported", public readonly cooldown = 0) {
+    constructor(public readonly reason: "configuration" | "capacity" | "upstream" | "unsupported", public readonly cooldown = 0, public readonly retryAt?: number) {
         super("Market data is unavailable.")
     }
 }
@@ -102,20 +102,23 @@ export class MarketAcquisition {
         const base = { p_endpoint: endpoint, p_key: key, p_lease: randomUUID() }
         const limit = endpoint === "time_series" ? historyQuota(demand, rpm) : rpm
         const args = { ...base, p_limit: limit, p_total_limit: total }
-        let claim = await rpc("market_acquire", args) as Claim
+        const request = { ...args, p_priority: endpoint === "time_series" ? demandRank[demand] : 2 }
+        let claim = await rpc("market_acquire", request) as Claim
         for (const delay of [250, 500, 1000]) {
             if (claim.status !== "busy") break
             await new Promise(resolve => setTimeout(resolve, delay))
-            claim = await rpc("market_acquire", args) as Claim
+            claim = await rpc("market_acquire", request) as Claim
         }
-        if ((claim.status === "hit" || claim.status === "stale") && claim.value) return claim.value
-        if (claim.status !== "claimed") throw new MarketUnavailable("capacity")
+        const cooldown = typeof claim.retryAt === "number" ? Math.max(1, Math.min(900, Math.ceil(claim.retryAt - Date.now() / 1000))) : 0
+        if ((claim.status === "hit" || claim.status === "stale") && claim.value) return { ...claim.value, retryAt: claim.retryAt }
+        if (claim.status !== "claimed") throw new MarketUnavailable("capacity", 0, cooldown ? Date.now() / 1000 + cooldown : undefined)
         let loaded: Load
         try { loaded = await load() }
         catch (error) {
             await rpc("market_finish", { ...base, p_value: null, p_ttl: 0, p_retain: 0,
                 p_cooldown: error instanceof MarketUnavailable ? error.cooldown : 0 }).catch(() => undefined)
-            if (claim.value) return claim.value
+            if (claim.value) return { ...claim.value, retryAt: error instanceof MarketUnavailable && error.cooldown > 0
+                ? Date.now() / 1000 + error.cooldown : undefined }
             throw error
         }
         const ttl = Math.min(maxRetention, loaded.negative ? 45 : fresh)

@@ -47,7 +47,7 @@ export async function GET(request: NextRequest) {
                 { status: 503, headers: { "Cache-Control": "no-store" } })
         }
         return NextResponse.json({ stats, ...(wanted.truncated.length ? { truncated: wanted.truncated } : {}),
-            ...(modern ? { schemaVersion: 1, metadataBySymbol, unavailable } : {}) },
+            ...(modern ? { schemaVersion: 1, metadataBySymbol, unavailable, retryAt: display?.retryAt } : {}) },
             { headers: { "Cache-Control": "no-store" } })
     } catch (error) { return marketError(error) }
 }
