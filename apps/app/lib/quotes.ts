@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto"
 import { marketQuota, MarketUnavailable } from "./market-provider/acquisition"
-import { admittedEquities, isCryptoSymbol, productionMarket, quoteReadings, readingIsCurrent } from "./market-provider/production"
+import { admittedEquities, displayChartReading, isCryptoSymbol, productionMarket, quoteReadings, readingIsCurrent } from "./market-provider/production"
 import type { QuoteReading } from "./market-provider/finazon"
 import type { MarketListing } from "./market-provider/contracts"
 
@@ -14,9 +14,9 @@ export type LiveQuote = {
     reading: QuoteReading
 }
 
-function liveQuote(reading: QuoteReading, name: string | null, now: number): LiveQuote {
+function liveQuote(reading: QuoteReading, name: string | null, now: number, display = false): LiveQuote {
     const { price, observedAt, previousClose } = reading.observation
-    const isStale = !readingIsCurrent(reading, now)
+    const isStale = !(display ? displayChartReading(reading, now) : readingIsCurrent(reading, now))
     const change = previousClose === null || isStale ? null : price - previousClose
     return { price, asOf: observedAt, isStale, change, changePct: change === null || previousClose === null
         ? null : change / previousClose * 100, name, reading }
@@ -59,13 +59,14 @@ export async function fetchDisplayQuotes(symbols: string[]) {
     })
     const chartQuotes = await market.cachedChartQuotes(needsQuote)
     const checkedAt = Date.now()
-    chartQuotes.forEach((reading, index) => {
-        if (!reading || !readingIsCurrent(reading, checkedAt)) return
+    chartQuotes.forEach((source, index) => {
+        const reading = source && displayChartReading(source, checkedAt)
+        if (!reading) return
         const symbol = needsQuote[index]
         const existing = quotes.get(symbol)
         if (existing?.isStale === false && (reading.observation.previousClose === null
             || Date.parse(reading.observation.observedAt) < Date.parse(existing.asOf))) return
-        quotes.set(symbol, liveQuote(reading, listings.get(symbol)?.name ?? knownNames[symbol] ?? null, checkedAt))
+        quotes.set(symbol, liveQuote(reading, listings.get(symbol)?.name ?? knownNames[symbol] ?? null, checkedAt, true))
     })
     const missing = [...admitted].filter(symbol => quotes.get(symbol)?.isStale !== false)
     const cached = await market.cachedDisplayPrices(missing)
@@ -88,13 +89,17 @@ export async function fetchDisplayQuotes(symbols: string[]) {
     })
     // The database arbitrates the rolling budget across sessions. Leave a
     // per-request ceiling below the acquisition layer’s in-flight limit.
+    const retryBySymbol = new Map<string, number>()
     await Promise.all(candidates.slice(0, foreground).map(async symbol => {
         try {
             const reading = await market.displayPrice(symbol)
             if (reading && reading.fetchedAt >= (prices.get(symbol)?.fetchedAt ?? 0)) prices.set(symbol, reading)
+            if (reading?.retryAt) retryBySymbol.set(symbol, reading.retryAt)
         } catch (error) {
-            if (!(error instanceof MarketUnavailable)) throw error
+            if (!(error instanceof MarketUnavailable) || error.reason === "configuration") throw error
+            if (error.retryAt || error.cooldown > 0) retryBySymbol.set(symbol, error.retryAt ?? Date.now() / 1000 + error.cooldown)
         }
     }))
-    return { quotes, admitted, prices, listings, knownNames }
+    const retryAt = Math.min(...retryBySymbol.values())
+    return { quotes, admitted, prices, listings, knownNames, retryAt: Number.isFinite(retryAt) ? retryAt : undefined }
 }

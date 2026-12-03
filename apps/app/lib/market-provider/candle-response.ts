@@ -1,4 +1,5 @@
-import { previousWeekday, type BarAdjustment, type BarTimeframe, type MarketBar } from "./contracts";
+import { type BarAdjustment, type BarTimeframe, type MarketBar } from "./contracts";
+import { equityClock, equityCloseMinute, isRegularBar, previousEquitySession } from "./equity-sessions";
 
 // Range pill → (timeframe, how far back).
 //
@@ -113,16 +114,13 @@ type Bar = MarketBar;
  * The chosen date is returned so the app can say which day it is drawing
  * rather than labelling a stale session "today".
  */
-const closeMinutes = new Intl.DateTimeFormat("en-US", {
-    timeZone: "America/New_York", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
-})
 const intervalMinutes: Partial<Record<BarTimeframe, number>> = {
     "1Min": 1, "5Min": 5, "15Min": 15, "30Min": 30, "1Hour": 60,
 }
 
 function latestDrawableSession(
     series: Bar[], timeframe?: BarTimeframe
-): { date: string; bars: Bar[]; previousClose: number | null } | null {
+): { date: string; bars: Bar[]; previousClose: number | null; previousCloseAt: number | null } | null {
     if (series.length === 0) return null;
 
     const byDate = new Map<string, Bar[]>();
@@ -147,16 +145,17 @@ function latestDrawableSession(
     // fetched, so this costs no extra request. Null when the window does not
     // reach back that far, and null means unknown, never zero.
     const earlier = series.filter((bar) => exchangeDate(new Date(bar.t)) < date);
-    const priorDay = previousWeekday(date);
+    const priorDay = previousEquitySession(date);
     const minutes = timeframe ? intervalMinutes[timeframe] : undefined;
     const close = minutes ? earlier.find(bar => {
         if (exchangeDate(new Date(bar.t)) !== priorDay) return false;
-        const values = Object.fromEntries(closeMinutes.formatToParts(new Date(bar.t)).map(({ type, value }) => [type, value]));
-        return Number(values.hour) * 60 + Number(values.minute) + minutes === 960;
+        const local = equityClock(Date.parse(bar.t));
+        return local.minute + minutes === equityCloseMinute(local.day);
     }) : null;
     const previousClose = close?.c ?? null;
 
-    return { date, bars: byDate.get(date) as Bar[], previousClose };
+    return { date, bars: byDate.get(date) as Bar[], previousClose,
+        previousCloseAt: close && minutes ? (Date.parse(close.t) + minutes * 60_000) / 1000 : null };
 }
 
 export function candleRequest(params: URLSearchParams, now = Date.now()) {
@@ -186,8 +185,11 @@ export function candleResponse(symbol: string, served: string, start: Date, seri
     // close, and a Monday request must not draw Thursday and Friday too.
     // The window above is deliberately wider than a day so a long weekend
     // still returns something; here it's trimmed back to one session.
-    const chosen = served === "1D" ? latestDrawableSession(series, timeframe) : null;
-    const trimmed = chosen ? chosen.bars : series;
+    const minutes = timeframe ? intervalMinutes[timeframe] : undefined;
+    const regular = served === "1D" && minutes
+        ? series.filter(bar => isRegularBar(Date.parse(bar.t), minutes, now)) : series;
+    const chosen = served === "1D" ? latestDrawableSession(regular, timeframe) : null;
+    const trimmed = chosen ? chosen.bars : regular;
 
     const mapPoints = (bars: MarketBar[]) => bars
         .map((bar) => ({
@@ -201,7 +203,7 @@ export function candleResponse(symbol: string, served: string, start: Date, seri
     const points = mapPoints(trimmed);
     const currentDate = exchangeDate(new Date(now));
     const currentPoints = served === "1D"
-        ? mapPoints(series.filter(bar => exchangeDate(new Date(bar.t)) === currentDate)) : [];
+        ? mapPoints(regular.filter(bar => exchangeDate(new Date(bar.t)) === currentDate)) : [];
 
     // On the long window, say whether this is the symbol's whole life or
     // just as far back as the plan reaches.
@@ -236,7 +238,7 @@ export function candleResponse(symbol: string, served: string, start: Date, seri
         symbol,
         range: served,
         points,
-        ...(chosen ? { session: chosen.date, previousClose: chosen.previousClose } : {}),
+        ...(chosen ? { session: chosen.date, previousClose: chosen.previousClose, previousCloseAt: chosen.previousCloseAt } : {}),
         ...(currentPoints.length >= 2 ? { currentSession: {
             session: currentDate, points: currentPoints, asOf: currentPoints.at(-1)!.t,
         } } : {}),

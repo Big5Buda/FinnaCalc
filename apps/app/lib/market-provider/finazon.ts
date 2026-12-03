@@ -1,5 +1,6 @@
+import { equityClock, equityCloseMinute, isRegularBar, previousEquitySession } from "./equity-sessions"
 import { MarketAcquisition, MarketUnavailable, type Acquired, type Endpoint, type HistoryDemand } from "./acquisition"
-import { equitySymbol, epoch, numeric, positive, previousWeekday, type BarAdjustment, type BarTimeframe,
+import { equitySymbol, epoch, numeric, positive, type BarAdjustment, type BarTimeframe,
     type EquityMarketData, type MarketBar, type MarketListing, type MarketObservation } from "./contracts"
 
 const base = "https://api.finazon.io/v2.1/finazon/us_stocks_essential/"
@@ -77,9 +78,9 @@ export function finazonQuoteTTL(now: number): number {
 
 export const displayPriceRetention = 6 * 60 * 60
 export const displayHistoryRetention = 48 * 60 * 60
-export type DisplayPriceReading = { price: number; fetchedAt: number; expiresAt: number }
+export type DisplayPriceReading = { price: number; fetchedAt: number; expiresAt: number; retryAt?: number }
 
-export type HistoryReading = { series: MarketBar[]; fetchedAt: number; expiresAt: number }
+export type HistoryReading = { series: MarketBar[]; fetchedAt: number; expiresAt: number; retryAt?: number }
 
 export type QuoteReading = {
     observation: MarketObservation
@@ -106,11 +107,7 @@ function chartParams(ticker: string, adjustment: BarAdjustment) {
 }
 
 function intradayObservation(value: unknown, now: number, barMinutes: number): MarketObservation | null {
-    const bars = finazonBars(value, now).filter(bar => {
-        const time = Date.parse(bar.t)
-        const minute = nyMinute(time)
-        return time + barMinutes * 60_000 <= now && minute >= 570 && minute + barMinutes <= 960
-    })
+    const bars = finazonBars(value, now).filter(bar => isRegularBar(Date.parse(bar.t), barMinutes, now))
     const last = bars[bars.length - 1]
     if (!last) return null
     const lastTime = Date.parse(last.t)
@@ -118,8 +115,8 @@ function intradayObservation(value: unknown, now: number, barMinutes: number): M
     // Do not guess an early-close or an illiquid session's closing trade.
     const earlier = bars.filter(bar => sessionDay(Date.parse(bar.t)) !== day)
     const prior = earlier[earlier.length - 1]
-    const previousClose = prior && sessionDay(Date.parse(prior.t)) === previousWeekday(day)
-        && nyMinute(Date.parse(prior.t)) + barMinutes === 960 ? prior.c : null
+    const previousClose = prior && sessionDay(Date.parse(prior.t)) === previousEquitySession(day)
+        && equityClock(Date.parse(prior.t)).minute + barMinutes === equityCloseMinute(sessionDay(Date.parse(prior.t))) ? prior.c : null
     const session = bars.filter(bar => sessionDay(Date.parse(bar.t)) === day)
     const complete = session.length > 0 && nyMinute(Date.parse(session[0].t)) === 570
         && session.every((bar, index) => Date.parse(bar.t) === Date.parse(session[0].t) + index * barMinutes * 60_000)
@@ -233,7 +230,7 @@ export class FinazonMarket implements EquityMarketData {
         if (price === null || !value?.fetchedAt || !value.expiresAt
             || value.fetchedAt > now + 5 || value.expiresAt <= value.fetchedAt
             || value.fetchedAt + displayPriceRetention <= now) return null
-        return { price, fetchedAt: value.fetchedAt, expiresAt: value.expiresAt }
+        return { price, fetchedAt: value.fetchedAt, expiresAt: value.expiresAt, retryAt: value.retryAt }
     }
 
     async displayPrice(ticker: string): Promise<DisplayPriceReading | null> {
@@ -344,7 +341,7 @@ export class FinazonMarket implements EquityMarketData {
         if (canonical) {
             const value = await this.acquire("time_series", canonical, this.historyTTL(timeframe), demand)
             return { series: this.historySeries(value.data, now, from, rows, timeframe, true),
-                fetchedAt: value.fetchedAt ?? 0, expiresAt: value.expiresAt ?? 0 }
+                fetchedAt: value.fetchedAt ?? 0, expiresAt: value.expiresAt ?? 0, retryAt: value.retryAt }
         }
         const pageSize = Math.min(rows, 1000)
         const all: MarketBar[] = []

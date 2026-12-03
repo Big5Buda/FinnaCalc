@@ -1,3 +1,4 @@
+import { equityClock, equityCloseMinute, isClosingObservation } from "./equity-sessions"
 import { createHash } from "node:crypto"
 import { companyNames } from "../investing/names"
 import { MarketUnavailable, marketDatabase } from "./acquisition"
@@ -43,6 +44,20 @@ export function isCryptoSymbol(symbol: string): boolean {
 export function readingIsCurrent(reading: QuoteReading, now: number): boolean {
     return reading.expiresAt > now / 1000 && currentMarketObservation(reading.observation, now)
         && (finazonQuoteTTL(now) > 60 || now - Date.parse(reading.observation.observedAt) <= 15 * 60_000)
+}
+
+// A proved terminal regular-session bar stays meaningful after closing.
+// This lease is display-only and never supplies untimestamped price to valuation.
+export function displayChartReading(reading: QuoteReading, now: number): QuoteReading | null {
+    if (reading.basis !== "chart-close" || reading.observation.previousClose === null) return null
+    const observed = Date.parse(reading.observation.observedAt)
+    if (!Number.isFinite(observed) || observed > reading.fetchedAt * 1000 + 1000) return null
+    if (isClosingObservation(observed, now) && reading.fetchedAt + 1800 > now / 1000) {
+        return { ...reading, expiresAt: reading.fetchedAt + 1800 }
+    }
+    const current = equityClock(now), close = equityCloseMinute(current.day)
+    return close !== null && current.minute < close && equityClock(observed).day === current.day
+        && readingIsCurrent(reading, now) ? reading : null
 }
 
 type Reader = Pick<FinazonMarket, "cachedReadings" | "snapshot" | "minuteClose">
