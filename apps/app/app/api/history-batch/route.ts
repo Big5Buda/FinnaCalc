@@ -61,12 +61,13 @@ export async function GET(request: NextRequest) {
                     : { status: "unavailable", reason: "history-not-current", retryAt: retryBySymbol.get(symbol) }
                 continue
             }
-            const body = candleResponse(symbol, served, start, row.series, false, timeframe)
+            const body = candleResponse(symbol, served, row.series, timeframe)
             if (body.points.length < 2) {
                 unavailable[symbol] = { status: "unavailable", reason: "history-insufficient", retryAt: retryBySymbol.get(symbol) }
                 continue
             }
             results[symbol] = { ...body, complete: true, source: "Finazon",
+                resolution: row.resolution, earliestPrecision: row.earliestPrecision, rowLimited: row.rowLimited,
                 ...(fresh ? {} : { staleUntil, retryAt: retryBySymbol.get(symbol) }),
                 fetchedAt: row.fetchedAt, expiresAt, asOf: body.points.at(-1)?.t ?? null }
         }

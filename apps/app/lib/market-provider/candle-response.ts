@@ -10,18 +10,8 @@ const RANGES: Record<string, { timeframe: BarTimeframe; days: number }> = {
     "1W": { timeframe: "30Min", days: 9 },
     "1M": { timeframe: "1Day", days: 32 },
     "1Y": { timeframe: "1Day", days: 370 },
-    // Five years, weekly: the longest window the app offers, and a promise
-    // we can keep. The free plan's history runs out around July 2020 for
-    // every older listing checked, so a pill reading "all time" would be a
-    // lie next to a company that listed in 1980. Five years sits inside that
-    // floor with room to spare, and about 260 weekly bars is well under the
-    // limit. Whether five years happens to BE a given symbol's whole life is
-    // answered per symbol below, since anything that listed recently really
-    // is complete.
     "5Y": { timeframe: "1Week", days: 365 * 5 + 7 },
-    // Kept so app builds already shipping "ALL" keep working. New callers
-    // should ask for 5Y and say five years.
-    ALL: { timeframe: "1Week", days: 365 * 20 },
+    ALL: { timeframe: "1Month", days: 0 },
 };
 
 // The candlestick view can ask for its own interval.
@@ -50,6 +40,7 @@ const BARS_PER_DAY: Record<BarTimeframe, number> = {
     "1Hour": 16,
     "1Day": 1,
     "1Week": 0.25,
+    "1Month": 0.04,
 };
 
 /** Alpaca's largest page. */
@@ -184,9 +175,11 @@ export function candleRequest(params: URLSearchParams, now = Date.now()) {
     // label and never know.
     const served = Object.hasOwn(RANGES, range) ? range : "1M";
     const preset = RANGES[served];
-    const timeframe = interval && Object.hasOwn(INTERVALS, interval) ? INTERVALS[interval] : preset.timeframe;
-    const start = new Date(now - preset.days * 24 * 60 * 60 * 1000);
-    const rows = rowsFor(timeframe, preset.days);
+    const timeframe = served !== "ALL" && interval && Object.hasOwn(INTERVALS, interval) ? INTERVALS[interval] : preset.timeframe;
+    // The vendor search is unbounded by a chosen start date. Its returned
+    // coverage and request row ceiling still apply independently per symbol.
+    const start = served === "ALL" ? new Date(Date.UTC(1970, 0, 2)) : new Date(now - preset.days * 24 * 60 * 60 * 1000);
+    const rows = served === "ALL" ? 1000 : rowsFor(timeframe, preset.days);
 
     // Total return rather than price return, for callers asking what a
     // holding actually earned. Charts stay on the split-only default.
@@ -195,7 +188,7 @@ export function candleRequest(params: URLSearchParams, now = Date.now()) {
     return { served, timeframe, start, rows, adjustment, sharedWeek: served === "1W" && interval === null };
 }
 
-export function candleResponse(symbol: string, served: string, start: Date, series: MarketBar[], inferCoverage: boolean,
+export function candleResponse(symbol: string, served: string, series: MarketBar[],
     timeframe?: BarTimeframe, now = Date.now()) {
     // 1D means the latest session, not the last four calendar days: markets
     // close, and a Monday request must not draw Thursday and Friday too.
@@ -221,31 +214,10 @@ export function candleResponse(symbol: string, served: string, start: Date, seri
     const currentPoints = served === "1D"
         ? mapPoints(regular.filter(bar => exchangeDate(new Date(bar.t)) === currentDate)) : [];
 
-    // On the long window, say whether this is the symbol's whole life or
-    // just as far back as the plan reaches.
-    //
-    // It differs per symbol and the difference is not cosmetic. Every
-    // listing older than the free plan's floor comes back starting on the
-    // same week (AAPL, KO, GE, XOM and IBM all begin 2020-07-27), so for
-    // those "all time" would be a plain lie: Apple listed in 1980.
-    // Symbols that listed after the floor really do come back complete,
-    // which is why RDDT starts at its 2024 IPO and HOOD at its 2021 one.
-    //
-    // Decided from the request rather than a hardcoded floor date, so it
-    // cannot rot if the plan's horizon moves: a symbol whose first bar
-    // sits at the edge of the window we asked for was already trading
-    // before it, and one whose first bar is well inside the window began
-    // there. The tolerance leans toward reporting "not complete", because
-    // over-disclosing costs a sentence and under-disclosing is a false
-    // claim about what the user is looking at.
-    let coversAllHistory: boolean | undefined;
-    let earliest: string | undefined;
-    if ((served === "5Y" || served === "ALL") && points.length > 0) {
-        const firstBar = points[0].t * 1000;
-        const TOLERANCE_MS = 14 * 24 * 60 * 60 * 1000;
-        coversAllHistory = inferCoverage && firstBar > start.getTime() + TOLERANCE_MS;
-        earliest = exchangeDate(new Date(firstBar));
-    }
+    // A deliberate five-year cutoff and a provider's first returned
+    // period cannot establish a listing's first day of trading.
+    const earliest = (served === "5Y" || served === "ALL") && points.length > 0
+        ? exchangeDate(new Date(points[0].t * 1000)) : undefined;
 
     // `session` and `previousClose` ride along on 1D only. The app needs
     // both to be honest: which day it is actually drawing, and the close
@@ -258,6 +230,6 @@ export function candleResponse(symbol: string, served: string, start: Date, seri
         ...(currentPoints.length >= 2 ? { currentSession: {
             session: currentDate, points: currentPoints, asOf: currentPoints.at(-1)!.t,
         } } : {}),
-        ...(coversAllHistory === undefined ? {} : { coversAllHistory, earliest }),
+        ...(earliest === undefined ? {} : { coversAllHistory: false, earliest }),
     };
 }

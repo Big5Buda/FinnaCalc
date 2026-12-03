@@ -13,8 +13,8 @@ export async function GET(request: NextRequest) {
     try {
         if (!(await admittedEquities([symbol])).admitted.length) throw new MarketUnavailable("unsupported")
         const { timeframe, start, rows, adjustment, served, sharedWeek } = candleRequest(params)
-        const { series } = await productionMarket().history(symbol, timeframe, start, rows, adjustment, "interactive", sharedWeek)
-        return NextResponse.json(candleResponse(symbol, served, start, series, false, timeframe),
+        const { series, resolution, earliestPrecision, rowLimited } = await productionMarket().history(symbol, timeframe, start, rows, adjustment, "interactive", sharedWeek)
+        return NextResponse.json({ ...candleResponse(symbol, served, series, timeframe), resolution, earliestPrecision, rowLimited },
             { headers: { "Cache-Control": "no-store" } })
     } catch (error) { return marketError(error, "Price history is unavailable.") }
 }

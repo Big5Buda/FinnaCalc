@@ -22,7 +22,7 @@ describe("regular equity sessions", () => {
         expect(equityCloseMinute("2026-11-26")).toBeNull()
         expect(previousEquitySession("2026-11-30")).toBe("2026-11-27")
         const now = moment("2026-11-30T14:40:00Z")
-        const response = candleResponse("AMZN", "1D", new Date(now - 5 * 86_400_000), series, false, "5Min", now)
+        const response = candleResponse("AMZN", "1D", series, "5Min", now)
         expect(response.session).toBe("2026-11-30")
         expect(response.previousClose).toBe(100)
         expect(response.previousCloseAt).toBe(moment("2026-11-27T18:00:00Z") / 1000)
