@@ -189,7 +189,7 @@ export function candleRequest(params: URLSearchParams, now = Date.now()) {
 }
 
 export function candleResponse(symbol: string, served: string, series: MarketBar[],
-    timeframe?: BarTimeframe, now = Date.now()) {
+    timeframe?: BarTimeframe, now = Date.now(), earliestPrecision?: "day" | "month") {
     // 1D means the latest session, not the last four calendar days: markets
     // close, and a Monday request must not draw Thursday and Friday too.
     // The window above is deliberately wider than a day so a long weekend
@@ -217,7 +217,8 @@ export function candleResponse(symbol: string, served: string, series: MarketBar
     // A deliberate five-year cutoff and a provider's first returned
     // period cannot establish a listing's first day of trading.
     const earliest = (served === "5Y" || served === "ALL") && points.length > 0
-        ? exchangeDate(new Date(points[0].t * 1000)) : undefined;
+        ? exchangeDate(new Date(points[0].t * 1000)).slice(0, earliestPrecision === "month" ? 7 : 10)
+        : undefined;
 
     // `session` and `previousClose` ride along on 1D only. The app needs
     // both to be honest: which day it is actually drawing, and the close

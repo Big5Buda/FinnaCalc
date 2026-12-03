@@ -1,5 +1,5 @@
 import { equityClock, equityCloseMinute, isRegularBar, previousEquitySession } from "./equity-sessions"
-import { teslaAggregateNeedsPatch, teslaPatchParams, teslaReaggregate, teslaSplitDay } from "./tesla-history"
+import { teslaAggregateNeedsPatch, teslaFirstTradingDay, teslaPatchParams, teslaReaggregate, teslaSplitDay } from "./tesla-history"
 import { MarketAcquisition, MarketUnavailable, type Acquired, type Endpoint, type HistoryDemand } from "./acquisition"
 import { equitySymbol, epoch, numeric, positive, type BarAdjustment, type BarTimeframe,
     type EquityMarketData, type MarketBar, type MarketListing, type MarketObservation } from "./contracts"
@@ -371,8 +371,10 @@ export class FinazonMarket implements EquityMarketData {
             start_at: String(monthStart.getTime() / 1000), end_at: String((monthEnd.getTime() + 6 * 3600000) / 1000),
         }, 129600)
         if (!opening) return null
-        const initial = opening.bars.filter(bar => sessionDay(Date.parse(bar.t)).startsWith(month))
-            .map(bar => ticker === "TSLA" && adjustment === "split" ? teslaSplitDay(bar) : bar)
+        const initial = opening.bars.filter(bar => {
+            const session = sessionDay(Date.parse(bar.t))
+            return session.startsWith(month) && (ticker !== "TSLA" || session >= teslaFirstTradingDay)
+        }).map(bar => ticker === "TSLA" && adjustment === "split" ? teslaSplitDay(bar) : bar)
         if (initial.length) {
             addEvidence(opening)
             const firstBars = initial.length > 1 ? [initial[0], initial[initial.length - 1]] : initial

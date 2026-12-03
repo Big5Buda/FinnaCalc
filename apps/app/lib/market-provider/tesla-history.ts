@@ -1,6 +1,9 @@
 import { equityClock } from "./equity-sessions"
 import type { MarketBar } from "./contracts"
 
+// Tesla priced the IPO on June 28. Public TSLA trading began June 29.
+export const teslaFirstTradingDay = "2010-06-29"
+
 const firstAffected = "2022-04-26"
 const firstPostSplit = "2022-08-25"
 const firstPatchMonth = "2022-04"

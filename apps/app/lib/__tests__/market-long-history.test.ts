@@ -84,6 +84,28 @@ describe("long Finazon charts", () => {
         expect(setup.calls.map(p => p.get("interval"))).toEqual(["1mo", "1d", "1mo", "1d", "5m"])
     })
 
+    test.each([
+        ["actual June 29 open", [bar("2010-06-29T04:00:00Z", 1.59), bar("2010-06-30T04:00:00Z", 1.59)], "day", "2010-06-29"],
+        ["first admissible sample later", [bar("2010-06-30T04:00:00Z", 1.59)], "day", "2010-06-30"],
+        ["only the IPO pricing date", [], "month", "2010-06"],
+    ] as const)("uses Tesla opening evidence at the right precision for %s", async (_, available, precision, earliest) => {
+        const bucket = bar("2010-06-28T04:00:00Z", 1.59)
+        const setup = fixture(params => params.get("interval") === "1mo"
+            ? [bucket, bar("2010-07-01T04:00:00Z", 1.3), bar("2026-11-01", 423)]
+            // On June 29 in UTC, but still an inadmissible June 28 NY session.
+            : [bar("2010-06-29T02:00:00Z", 1.59), ...available])
+        const all = await setup.read("TSLA", "ALL")
+        expect(all.earliestPrecision).toBe(precision)
+        const body = candleResponse("TSLA", "ALL", all.series, "1Month", now, all.earliestPrecision)
+        expect(body).toMatchObject({ earliest, coversAllHistory: false })
+        expect(body.points[0].t).toBe(available[0]?.t ?? bucket.t)
+        const request = candleRequest(new URLSearchParams("range=ALL"), now)
+        const [warm] = await setup.market.cachedHistory(["TSLA"], request.timeframe, request.start, request.rows, request.adjustment)
+        expect(warm?.series).toEqual(all.series)
+        expect(warm?.earliestPrecision).toBe(precision)
+        expect(setup.calls).toHaveLength(2)
+    })
+
     test("rebuilds the affected Tesla weekly bars from normalized sessions and shares their fixed repair key", async () => {
         const daily: ReturnType<typeof bar>[] = []
         for (const t = new Date("2022-04-01T12:00:00Z"); t < new Date("2022-09-01T12:00:00Z"); t.setUTCDate(t.getUTCDate() + 1)) {

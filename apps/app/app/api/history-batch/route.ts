@@ -61,7 +61,7 @@ export async function GET(request: NextRequest) {
                     : { status: "unavailable", reason: "history-not-current", retryAt: retryBySymbol.get(symbol) }
                 continue
             }
-            const body = candleResponse(symbol, served, row.series, timeframe)
+            const body = candleResponse(symbol, served, row.series, timeframe, Date.now(), row.earliestPrecision)
             if (body.points.length < 2) {
                 unavailable[symbol] = { status: "unavailable", reason: "history-insufficient", retryAt: retryBySymbol.get(symbol) }
                 continue
