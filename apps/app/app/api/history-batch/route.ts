@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server"
-import { candleRequest, candleResponse } from "@/lib/market-provider/candle-response"
+import { candleRequest, candleResponse, closedSessionDisplayUntil } from "@/lib/market-provider/candle-response"
 import { admittedEquities, productionMarket } from "@/lib/market-provider/production"
 import { marketError, marketSymbolsParameter } from "@/lib/market-provider/route-response"
 import { displayHistoryRetention } from "@/lib/market-provider/finazon"
@@ -21,8 +21,12 @@ export async function GET(request: NextRequest) {
         const history = await market.cachedHistory(admitted, timeframe, start, rows, adjustment, sharedWeek)
         const now = Date.now() / 1000
         const display = params.get("displayHistory") === "1"
+        function finished(row: (typeof history)[number]) {
+            return display && served === "1D" && row
+                ? closedSessionDisplayUntil(row.series, timeframe, row.fetchedAt, now * 1000, displayHistoryRetention) : null
+        }
         const cold = admitted.filter((_, index) => (history[index]?.series.length ?? 0) < 2).sort()
-        const expired = admitted.filter((_, index) => (history[index]?.series.length ?? 0) >= 2 && history[index]!.expiresAt <= now).sort()
+        const expired = admitted.filter((_, index) => (history[index]?.series.length ?? 0) >= 2 && history[index]!.expiresAt <= now && (finished(history[index]) ?? 0) <= now).sort()
         const demand = admitted.length === 1 || served === "1D" || served === "1W" ? "interactive" : "analysis"
         const { rpm, total } = marketQuota("time_series")
         const perBatch = Math.min(historyQuota(demand, rpm), total, 12)
@@ -49,7 +53,8 @@ export async function GET(request: NextRequest) {
         for (const symbol of wanted.symbols) {
             const index = admitted.indexOf(symbol)
             const row = index < 0 ? null : history[index]
-            const fresh = !!row && row.expiresAt > Date.now() / 1000
+            const expiresAt = Math.max(row?.expiresAt ?? 0, finished(row) ?? 0)
+            const fresh = !!row && expiresAt > Date.now() / 1000
             const staleUntil = row ? row.fetchedAt + displayHistoryRetention : 0
             if (!row || (!fresh && (!display || staleUntil <= Date.now() / 1000))) {
                 unavailable[symbol] = index < 0 ? { status: "unsupported", reason: "outside-equity-reference" }
@@ -63,7 +68,7 @@ export async function GET(request: NextRequest) {
             }
             results[symbol] = { ...body, complete: true, source: "Finazon",
                 ...(fresh ? {} : { staleUntil, retryAt: retryBySymbol.get(symbol) }),
-                fetchedAt: row.fetchedAt, expiresAt: row.expiresAt, asOf: body.points.at(-1)?.t ?? null }
+                fetchedAt: row.fetchedAt, expiresAt, asOf: body.points.at(-1)?.t ?? null }
         }
         return NextResponse.json({ schemaVersion: 1, requested: wanted.symbols, results, unavailable },
             { headers: { "Cache-Control": "no-store" } })

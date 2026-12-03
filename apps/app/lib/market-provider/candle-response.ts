@@ -1,5 +1,5 @@
 import { type BarAdjustment, type BarTimeframe, type MarketBar } from "./contracts";
-import { equityClock, equityCloseMinute, isRegularBar, previousEquitySession } from "./equity-sessions";
+import { equityClock, equityCloseMinute, isClosingObservation, isRegularBar, previousEquitySession } from "./equity-sessions";
 
 // Range pill → (timeframe, how far back).
 //
@@ -114,7 +114,7 @@ type Bar = MarketBar;
  * The chosen date is returned so the app can say which day it is drawing
  * rather than labelling a stale session "today".
  */
-const intervalMinutes: Partial<Record<BarTimeframe, number>> = {
+export const intervalMinutes: Partial<Record<BarTimeframe, number>> = {
     "1Min": 1, "5Min": 5, "15Min": 15, "30Min": 30, "1Hour": 60,
 }
 
@@ -156,6 +156,22 @@ function latestDrawableSession(
 
     return { date, bars: byDate.get(date) as Bar[], previousClose,
         previousCloseAt: close && minutes ? (Date.parse(close.t) + minutes * 60_000) / 1000 : null };
+}
+
+export function closedSessionDisplayUntil(
+    series: MarketBar[], timeframe: BarTimeframe, fetchedAt: number, now: number, retention: number,
+): number | null {
+    const minutes = intervalMinutes[timeframe]
+    if (!minutes || fetchedAt <= 0 || fetchedAt + retention <= now / 1000) return null
+    const current = equityClock(now)
+    const last = series.findLast(bar => isRegularBar(Date.parse(bar.t), minutes, now))
+    if (!last) return null
+    const completedAt = Date.parse(last.t) + minutes * 60_000
+    if (!isClosingObservation(completedAt, now) || completedAt > fetchedAt * 1000 + 1000) return null
+    // Refresh promptly if a new regular session is approaching. This lease
+    // only applies to the immutable chart and never feeds valuation quotes.
+    const toOpen = equityCloseMinute(current.day) !== null && current.minute < 570 ? (570 - current.minute - 1) * 60 : 600
+    return Math.min(fetchedAt + retention, now / 1000 + Math.min(600, Math.max(0, toOpen)))
 }
 
 export function candleRequest(params: URLSearchParams, now = Date.now()) {

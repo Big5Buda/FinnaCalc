@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { candleResponse } from "../market-provider/candle-response"
+import { candleResponse, closedSessionDisplayUntil } from "../market-provider/candle-response"
 import type { MarketBar } from "../market-provider/contracts"
 import { equityCloseMinute, isClosingObservation, previousEquitySession } from "../market-provider/equity-sessions"
 import { displayChartReading, readingIsCurrent } from "../market-provider/production"
@@ -40,6 +40,16 @@ describe("regular equity sessions", () => {
             expect(displayChartReading({ ...reading, observation: { ...reading.observation, observedAt: "2026-12-04T20:55:00Z" } }, now)).toBeNull()
         }
         expect(isClosingObservation(moment(close), moment("2026-12-07T14:30:00Z"))).toBe(false)
+    })
+
+    it("serves a retained regular close without re-acquiring or changing its observation", () => {
+        const now = moment("2026-12-02T23:50:00Z")
+        const acquired = moment("2026-12-02T21:01:00Z") / 1000
+        const retained = [bar("2026-12-02T20:55:00Z", 115), bar("2026-12-02T21:05:00Z", 145)]
+        expect(closedSessionDisplayUntil(retained, "5Min", acquired, now, 172800)).toBe(now / 1000 + 600)
+        expect(closedSessionDisplayUntil(retained, "5Min", acquired - 300, now, 172800)).toBeNull()
+        expect(closedSessionDisplayUntil(retained.slice(1), "5Min", acquired, now, 172800)).toBeNull()
+        expect(closedSessionDisplayUntil(retained, "5Min", acquired, moment("2026-12-03T14:30:00Z"), 172800)).toBeNull()
     })
 
     it("accepts a fresh regular-session reading without waiting for closing time", () => {
