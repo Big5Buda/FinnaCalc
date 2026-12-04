@@ -63,6 +63,7 @@ export async function POST(req: Request) {
             products: [PRODUCT_MAP[product]],
             country_codes: [CountryCode.Us],
             language: "en",
+            ...(product === "transactions" ? { transactions: { days_requested: 730 } } : {}),
         })
         return NextResponse.json({ link_token: response.data.link_token })
     } catch (err: any) {
