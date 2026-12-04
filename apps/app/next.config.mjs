@@ -10,6 +10,15 @@ const nextConfig = {
     unoptimized: true,
   },
 
+  async headers() {
+    return [
+      {
+        source: "/.well-known/apple-app-site-association",
+        headers: [{ key: "Content-Type", value: "application/json" }],
+      },
+    ]
+  },
+
   /**
    * /investing/safe-investments was retired rather than moved. It ranked three
    * hand-picked instruments as the "safest", each with a risk grade this app
