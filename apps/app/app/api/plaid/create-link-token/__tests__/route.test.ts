@@ -38,5 +38,5 @@ it.each([
         language: "en",
         ...(days ? { transactions: { days_requested: days } } : {}),
     })
-    expect(mocks.gate).toHaveBeenCalledWith("account-a", feature)
+    expect(mocks.gate).toHaveBeenCalledWith("account-a", feature, expect.any(Headers))
 })

@@ -16,7 +16,7 @@ it("free preview remains restrictive even for an allowlisted developer",async()=
 it("another account or signed-out request receives no developer permission",async()=>{
  for(const user of [OTHER,null]) {
   const r=await personalChatContext({requested:["budgeting","investing"],budget:"PRIVATE_B",portfolio:"PRIVATE_P"},user)
-  expect(r).not.toContain("PRIVATE_");expect(access).toHaveBeenCalledWith(user,"budgeting")
+  expect(r).not.toContain("PRIVATE_");expect(access).toHaveBeenCalledWith(user,"budgeting",undefined)
  }
 })
 it("client developer/Pro assertions are rejected and cannot impersonate the allowlisted user",async()=>{

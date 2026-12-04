@@ -1,6 +1,6 @@
 import { z } from "zod"
 import { paidFeatureError, type PaidFeature } from "./paid-feature-access"
-import { developerAIAccess } from "./developer-access"
+import { developerAIAccess, developerPreviewTier } from "./developer-access"
 
 const schema = z.object({
     requested: z.array(z.enum(["budgeting", "investing"])).max(2),
@@ -13,7 +13,7 @@ const schema = z.object({
 }).strict()
 
 /** Permission comes from verified server entitlements, never client plan flags. */
-export async function personalChatContext(raw: unknown, userId: string | null): Promise<string | Response> {
+export async function personalChatContext(raw: unknown, userId: string | null, headers?: Headers): Promise<string | Response> {
     const parsed = schema.safeParse(raw)
     if (!parsed.success) return Response.json({ error: "Invalid personal context." }, { status: 400 })
     const data = parsed.data
@@ -37,7 +37,8 @@ export async function personalChatContext(raw: unknown, userId: string | null): 
         // (FINNACALC_DEVELOPER_AI_USER_IDS). Applied only after the client's
         // restrict-only locked list, and only to this prompt: it fabricates
         // no tier and is never derived from the request.
-        const denied = developerAIAccess(userId) ? null : await paidFeatureError(userId, feature)
+        const denied = !developerPreviewTier(userId, headers) && developerAIAccess(userId)
+            ? null : await paidFeatureError(userId, feature, headers)
         if (denied && denied.status >= 500) return denied
         if (denied) {
             // Never include the supplied snapshot in a model prompt on denial.

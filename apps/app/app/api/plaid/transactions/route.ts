@@ -127,7 +127,7 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ error: "Sign in to connect a bank." }, { status: 401 })
     }
 
-    const accessError = await plaidFeatureError(appUserId, "budgeting")
+    const accessError = await plaidFeatureError(appUserId, "budgeting", req.headers)
     if (accessError) return accessError
 
     // No body at all is the refresh case, so a parse failure isn't an error.
@@ -143,7 +143,7 @@ export async function POST(req: NextRequest) {
         // this institution can be read again without another trip through
         // Plaid Link.
         const linkedItemId = body.public_token
-            ? await linkBankForUser(appUserId, body.public_token, body.institution ?? null)
+            ? await linkBankForUser(appUserId, body.public_token, body.institution ?? null, req.headers)
             : undefined
 
         const items = await loadItems(appUserId)

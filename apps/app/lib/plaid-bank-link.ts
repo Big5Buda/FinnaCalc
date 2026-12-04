@@ -6,11 +6,11 @@ import { BankConnectionLimitError, BankConnectionOwnershipError, loadItemOwner, 
 /** An exchanged token creates a live, billable Item. Roll back a new Item if
  * the atomic storage admission fails, including a concurrent third login.
  */
-export async function linkBankForUser(userId: string, publicToken: string, institution: string | null) {
+export async function linkBankForUser(userId: string, publicToken: string, institution: string | null, headers?: Headers) {
     const cleanup = await connectionLinkGuard(userId)
     if(cleanup) throw new Error("Connection cleanup is finishing or unavailable. Please try linking again shortly.")
     const existing = await loadItems(userId)
-    const allowance = await bankConnectionAllowance(userId)
+    const allowance = await bankConnectionAllowance(userId, headers)
     if (existing.length >= allowance) throw new BankConnectionLimitError(allowance)
     const client = getPlaidClient()
     const { data } = await client.itemPublicTokenExchange({ public_token: publicToken })

@@ -25,7 +25,7 @@ export async function GET(req:NextRequest){
             const st=getSnapTrade(session)
             const {data:connections}=await fenced(()=>st.connections.listBrokerageAuthorizations({userId:session.userId,userSecret:session.userSecret},{timeout:8000}))
             if(!Array.isArray(connections))throw new ActivitiesHTTPError(503,'brokerage_authorizations_unavailable')
-            const scope=await fenced(()=>brokerageReadScope(owner,session,connections,wantsCountedScope(req.url)))
+            const scope=await fenced(()=>brokerageReadScope(owner,session,connections,wantsCountedScope(req.url),req.headers))
             if('denied'in scope){activitiesMemory.invalidate(owner);throw new ActivitiesHTTPError(scope.denied.status,'brokerage_scope_denied')}
             const {data:accounts}=await fenced(()=>st.accountInformation.listUserAccounts({userId:session.userId,userSecret:session.userSecret},{timeout:8000}))
             if(!Array.isArray(accounts))throw new ActivitiesHTTPError(503,'brokerage_accounts_unavailable')

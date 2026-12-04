@@ -30,3 +30,16 @@ export function developerAIAccess(verifiedUserId: string | null): boolean {
 export function developerBankingAccess(verifiedUserId: string | null): boolean {
     return allowlisted("FINNACALC_DEVELOPER_BANK_USER_IDS", verifiedUserId)
 }
+
+/** Separate opt-in for owners testing the full native plan matrix. */
+export function developerPlanPreviewAccess(verifiedUserId: string | null): boolean {
+    return allowlisted("FINNACALC_DEVELOPER_PREVIEW_USER_IDS", verifiedUserId)
+}
+
+export function developerPreviewTier(verifiedUserId: string | null, headers?: Headers): "free" | "plus" | "trader" | "pro" | undefined {
+    const tier = headers?.get("X-FinnaCalc-Plan-Preview")
+    if (!tier || !developerPlanPreviewAccess(verifiedUserId)) return undefined
+    if (tier === "developer") return "pro"
+    if (tier === "free" || tier === "plus" || tier === "trader" || tier === "pro") return tier
+    return undefined
+}

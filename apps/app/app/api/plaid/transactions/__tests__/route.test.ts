@@ -124,7 +124,7 @@ it("reports a newly saved bank's pending history and reads its backfill on a nor
     expect(await response.json()).toMatchObject({
         code: "bank_transactions_pending", accounts: [], transactions: [], pendingInstitutions: ["Second Bank"],
     })
-    expect(mocks.link).toHaveBeenCalledExactlyOnceWith("account-a", "public-token", "Second Bank")
+    expect(mocks.link).toHaveBeenCalledExactlyOnceWith("account-a", "public-token", "Second Bank", expect.any(Headers))
 
     const partial = await POST(request())
     expect(partial.status).toBe(200)

@@ -53,11 +53,11 @@ export function countedConnectionId(connections: Connection[]): string | null {
  * An entitlement outage still fails closed (503), and adding a connection is
  * still refused by brokerageLimitError.
  */
-export async function brokerageReadScope(userId: string, session: SnapTradeSession, existing?: Connection[], narrow = false):
+export async function brokerageReadScope(userId: string, session: SnapTradeSession, existing?: Connection[], narrow = false, headers?: Headers):
     Promise<{ denied: Response } | { countedConnectionId: string | null }> {
     const connections = existing ?? await listConnections(session)
     if (connections.length <= 1) return { countedConnectionId: null }
-    const denied = await paidFeatureError(userId, "investing")
+    const denied = await paidFeatureError(userId, "investing", headers)
     if (!denied) return { countedConnectionId: null }
     if (denied.status !== 403) return { denied }
     const counted = narrow ? countedConnectionId(connections) : null
@@ -73,10 +73,10 @@ export function wantsCountedScope(url: string): boolean {
 const LIMIT_MESSAGE = "The free plan includes one brokerage connection. Disconnect extra brokerages or upgrade to Investing Plus or FinnaCalc Pro. Your brokerage accounts and existing orders are not deleted."
 
 /** Free access includes one brokerage login and all accounts under that login. */
-export async function brokerageLimitError(userId: string, session: SnapTradeSession, existing?: Connection[], adding = false): Promise<Response | null> {
+export async function brokerageLimitError(userId: string, session: SnapTradeSession, existing?: Connection[], adding = false, headers?: Headers): Promise<Response | null> {
     const connections = existing ?? await listConnections(session)
     if (connections.length + (adding ? 1 : 0) <= 1) return null
-    const denied = await paidFeatureError(userId, "investing")
+    const denied = await paidFeatureError(userId, "investing", headers)
     if (denied?.status === 403) return Response.json({
         code: "brokerage_connection_limit",
         error: LIMIT_MESSAGE,

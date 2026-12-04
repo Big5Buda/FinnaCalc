@@ -16,14 +16,14 @@ it("checks feature permissions separately and includes only the allowed data", a
     const result = await personalChatContext({ requested: ["budgeting", "investing"], budget: "SECRET_BUDGET", portfolio: "ALLOWED_HOLDINGS" }, "trader")
     expect(result).not.toContain("SECRET_BUDGET")
     expect(result).toContain("ALLOWED_HOLDINGS")
-    expect(mocks.access).toHaveBeenCalledWith("trader", "budgeting")
-    expect(mocks.access).toHaveBeenCalledWith("trader", "investing")
+    expect(mocks.access).toHaveBeenCalledWith("trader", "budgeting", undefined)
+    expect(mocks.access).toHaveBeenCalledWith("trader", "investing", undefined)
 })
 it("requires authorization even when the client omits a supplied domain from requested", async () => {
     mocks.access.mockResolvedValue(new Response("no", { status: 401 }))
     const result = await personalChatContext({ requested: [], budget: "SECRET_BUDGET" }, null)
     expect(result).not.toContain("SECRET_BUDGET")
-    expect(mocks.access).toHaveBeenCalledWith(null, "budgeting")
+    expect(mocks.access).toHaveBeenCalledWith(null, "budgeting", undefined)
 })
 it("does not mistake unavailable verification for a free account", async () => {
     mocks.access.mockResolvedValue(new Response("offline", { status: 503 }))

@@ -1,4 +1,4 @@
-import { beforeEach, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, expect, it, vi } from "vitest"
 const mocks = vi.hoisted(() => ({ apple: vi.fn(), stripe: vi.fn() }))
 vi.mock("../apple-entitlement-store", () => ({ loadActiveAppleGrants: mocks.apple }))
 vi.mock("../billing-entitlements", () => ({ loadEntitlement: mocks.stripe, entitlementIsActive: (row: any) => row != null && ["active", "trialing"].includes(row.status) }))
@@ -8,6 +8,7 @@ beforeEach(() => {
     mocks.apple.mockResolvedValue([])
     mocks.stripe.mockResolvedValue(null)
 })
+afterEach(() => vi.unstubAllEnvs())
 it("requires identity before reading or granting a paid entitlement", async () => {
     expect((await paidFeatureError(null, "budgeting"))?.status).toBe(401)
     expect(mocks.apple).not.toHaveBeenCalled()
@@ -44,4 +45,20 @@ it("unavailable entitlement verification fails closed", async () => {
         failures: [{ stage: "apple_entitlements", code: "PGRST205" }] })
     expect(JSON.stringify([warn.mock.calls, body])).not.toContain("SECRET-DO-NOT-LOG")
     warn.mockRestore()
+})
+
+it.each([
+    ["free", 403, 403], ["plus", null, 403], ["trader", 403, null],
+    ["developer", null, null], ["pro", null, null],
+] as const)("uses the verified %s preview for budgeting and investing", async (tier, budget, investing) => {
+    const owner = "11111111-1111-4111-8111-111111111111"
+    vi.stubEnv("FINNACALC_DEVELOPER_PREVIEW_USER_IDS", owner)
+    vi.stubEnv("FINNACALC_DEVELOPER_INVESTING_USER_IDS", owner)
+    mocks.apple.mockResolvedValue([{ tier: "pro" }])
+    const headers = new Headers({ "X-FinnaCalc-Plan-Preview": tier })
+    expect((await paidFeatureError(owner, "budgeting", headers))?.status ?? null).toBe(budget)
+    expect((await paidFeatureError(owner, "investing", headers))?.status ?? null).toBe(investing)
+    expect(mocks.apple).not.toHaveBeenCalled()
+    expect(await paidFeatureError(owner, "budgeting")).toBeNull()
+    expect((await paidFeatureError(null, "budgeting", headers))?.status).toBe(401)
 })

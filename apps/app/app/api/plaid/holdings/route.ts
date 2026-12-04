@@ -40,7 +40,7 @@ function titleCase(s: string) {
 
 export async function POST(req: Request) {
     const userId = await verifiedAppUserId(req)
-    const accessError = await plaidFeatureError(userId, "investing")
+    const accessError = await plaidFeatureError(userId, "investing", req.headers)
     if (accessError) return accessError
     if (!isPlaidConfigured()) {
         return NextResponse.json(

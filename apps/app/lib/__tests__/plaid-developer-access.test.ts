@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 const mocks = vi.hoisted(() => ({
     auth: vi.fn(), apple: vi.fn(), stripe: vi.fn(), items: vi.fn(), save: vi.fn(),
-    token: vi.fn(), exchange: vi.fn(), holdings: vi.fn(), configured: vi.fn(),
+    token: vi.fn(), exchange: vi.fn(), holdings: vi.fn(), transactions: vi.fn(), configured: vi.fn(),
 }))
 vi.mock("@/lib/supabase-auth", () => ({ verifiedAppUserId: mocks.auth }))
 // The production link guard has separate cleanup tests. Keep this test offline.
@@ -20,6 +20,7 @@ vi.mock("@/lib/plaid", () => ({
     getPlaidClient: () => ({
         linkTokenCreate: mocks.token, itemPublicTokenExchange: mocks.exchange,
         investmentsHoldingsGet: mocks.holdings,
+        transactionsGet: mocks.transactions,
     }),
 }))
 
@@ -34,15 +35,21 @@ const owner = "a3a7b8d0-02bd-43df-94a1-c077dcb0dbea"
 const other = "d0f581fc-60b4-4d5e-82ca-2617a2ab735c"
 const bankEnv = "FINNACALC_DEVELOPER_BANK_USER_IDS"
 const investEnv = "FINNACALC_DEVELOPER_INVESTING_USER_IDS"
-const get = () => new NextRequest("https://example.invalid", { headers: { Authorization: "Bearer fixture" } })
-const post = (body: unknown) => new NextRequest("https://example.invalid", {
+const previewEnv = "FINNACALC_DEVELOPER_PREVIEW_USER_IDS"
+const headers = (tier?: string) => ({
+    Authorization: "Bearer fixture",
+    ...(tier ? { "X-FinnaCalc-Plan-Preview": tier } : {}),
+})
+const get = (tier?: string) => new NextRequest("https://example.invalid", { headers: headers(tier) })
+const post = (body: unknown, tier?: string) => new NextRequest("https://example.invalid", {
     method: "POST", body: JSON.stringify(body),
-    headers: { Authorization: "Bearer fixture", "X-FinnaCalc-Developer": "true" },
+    headers: { ...headers(tier), "X-FinnaCalc-Developer": "true" },
 })
 beforeEach(() => {
     vi.resetAllMocks()
     vi.stubEnv(bankEnv, owner.toUpperCase())
     vi.stubEnv(investEnv, "")
+    vi.stubEnv(previewEnv, "")
     mocks.auth.mockResolvedValue(owner)
     mocks.configured.mockReturnValue(true)
     mocks.apple.mockResolvedValue([])
@@ -52,6 +59,7 @@ beforeEach(() => {
     mocks.token.mockResolvedValue({ data: { link_token: "fixture-link-token" } })
     mocks.exchange.mockResolvedValue({ data: { item_id: "fixture-item", access_token: "fixture-access-token" } })
     mocks.holdings.mockResolvedValue({ data: { holdings: [], securities: [], accounts: [] } })
+    mocks.transactions.mockRejectedValue({ response: { data: { error_code: "PRODUCT_NOT_READY" } } })
 })
 afterEach(() => vi.unstubAllEnvs())
 
@@ -117,5 +125,41 @@ describe("developer bank access", () => {
         expect((await holdings(post({ public_token: "fixture-token" }))).status).toBe(200)
         expect((await create(post({ product: "transactions" }))).status).toBe(403)
         expect((await connections(get())).status).toBe(403)
+    })
+
+    it.each(["developer", "pro"])("allows another Item in the verified %s preview with one bound across all routes", async tier => {
+        vi.stubEnv(bankEnv, "")
+        vi.stubEnv(previewEnv, owner)
+        const linked = Array.from({ length: 3 }, (_, index) => ({ itemId: String(index) }))
+        mocks.items.mockResolvedValue(linked)
+        mocks.items.mockResolvedValueOnce(linked.slice(0, 2))
+        expect(await (await developerStatus(get())).json()).toMatchObject({ planPreviewAccess: true })
+        expect((await create(post({ product: "transactions" }, tier))).status).toBe(200)
+        const pending = await transactions(post({ public_token: "fixture-token" }, tier))
+        expect(pending.status).toBe(409)
+        expect(await pending.json()).toMatchObject({ code: "bank_transactions_pending" })
+        expect(mocks.save).toHaveBeenCalledWith(owner, expect.objectContaining({ itemId: "fixture-item" }), 5)
+        const listed = await (await connections(get(tier))).json()
+        expect(listed).toMatchObject({ allowance: 5, included: 5, developerPreview: true })
+        expect(listed.connections.every((item: { includedInPlan: boolean }) => item.includedInPlan)).toBe(true)
+        expect(mocks.apple).not.toHaveBeenCalled()
+        mocks.items.mockResolvedValue(Array.from({ length: 5 }, (_, index) => ({ itemId: String(index) })))
+        expect((await create(post({ product: "transactions" }, tier))).status).toBe(409)
+        expect((await transactions(post({ public_token: "fixture-token" }, tier))).status).toBe(409)
+        expect(mocks.exchange).toHaveBeenCalledTimes(1)
+    })
+
+    it("keeps lower preview gates, actual add-ons, verified auth, and forged headers separate", async () => {
+        vi.stubEnv(previewEnv, owner)
+        expect((await create(post({ product: "transactions" }, "free"))).status).toBe(403)
+        expect((await create(post({ product: "transactions" }, "trader"))).status).toBe(403)
+        expect(await (await connections(get("plus"))).json()).toMatchObject({ allowance: 2, developerPreview: true })
+        mocks.auth.mockResolvedValue(null)
+        expect((await create(post({ product: "transactions" }, "pro"))).status).toBe(401)
+        mocks.auth.mockResolvedValue(other)
+        expect((await create(post({ product: "transactions", userId: owner }, "pro"))).status).toBe(403)
+        mocks.apple.mockResolvedValue([{ tier: "plus" }, { tier: "bank_addon", productId: "com.finnacalc.bank.extra.monthly" }])
+        expect((await create(post({ product: "transactions" }, "free"))).status).toBe(200)
+        expect(await (await connections(get("pro"))).json()).toMatchObject({ allowance: 3, included: 2, developerPreview: false })
     })
 })
