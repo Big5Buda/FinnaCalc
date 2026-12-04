@@ -12,7 +12,7 @@ export async function readTransactionPages(
     let expected: number | undefined
 
     do {
-        const page = await fetchPage(transactions.length, 250)
+        const page = await fetchPage(transactions.length, 500)
         const total = page.total_transactions
         if (!Number.isSafeInteger(total) || total < 0) {
             throw new Error("The bank returned an invalid transaction count. Please refresh again.")

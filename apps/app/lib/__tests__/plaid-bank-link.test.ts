@@ -35,7 +35,7 @@ it("admits a third login when a bank add-on has paid for it", async () => {
     expect(mocks.save).toHaveBeenCalledWith("user", { itemId: "new-bank", accessToken: "new-token", institution: "Bank" }, 3)
 })
 it("admits the second login using the atomic database guard", async () => {
-    await linkBankForUser("user", "public-token", "Bank")
+    await expect(linkBankForUser("user", "public-token", "Bank")).resolves.toBe("new-bank")
     expect(mocks.save).toHaveBeenCalledWith("user", { itemId: "new-bank", accessToken: "new-token", institution: "Bank" }, 2)
     expect(mocks.remove).not.toHaveBeenCalled()
 })
@@ -70,7 +70,7 @@ it("never revokes another account's Item on a database ownership conflict", asyn
 it("preserves a committed Item when only the save response was lost", async () => {
     mocks.save.mockRejectedValue(new Error("Response lost"))
     mocks.owner.mockResolvedValue("user")
-    await linkBankForUser("user", "public-token", "Bank")
+    await expect(linkBankForUser("user", "public-token", "Bank")).resolves.toBe("new-bank")
     expect(mocks.remove).not.toHaveBeenCalled()
 })
 it("does not revoke while save status is still unknown", async () => {

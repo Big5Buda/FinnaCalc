@@ -8,15 +8,15 @@ const transactions = (start: number, count: number) => Array.from({ length: coun
 const accounts = [{ account_id: "bank-account" }] as AccountBase[]
 
 describe("complete bank transaction pagination", () => {
-    it("loads records beyond the first 250 and keeps balances once", async () => {
-        const fetch = vi.fn(async (offset: number) => ({
-            accounts, total_transactions: 501,
-            transactions: transactions(offset, Math.min(250, 501 - offset)),
+    it("uses Plaid's maximum page size and keeps balances once", async () => {
+        const fetch = vi.fn(async (offset: number, count: number) => ({
+            accounts, total_transactions: 1001,
+            transactions: transactions(offset, Math.min(count, 1001 - offset)),
         }))
         const result = await readTransactionPages(fetch)
-        expect(result.transactions).toHaveLength(501)
+        expect(result.transactions).toHaveLength(1001)
         expect(result.accounts).toHaveLength(1)
-        expect(fetch.mock.calls.map(call => call[0])).toEqual([0, 250, 500])
+        expect(fetch.mock.calls).toEqual([[0, 500], [500, 500], [1000, 500]])
     })
 
     it("keeps accounts with genuinely empty histories", async () => {

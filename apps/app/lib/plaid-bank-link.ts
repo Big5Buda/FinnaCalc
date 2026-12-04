@@ -25,7 +25,7 @@ export async function linkBankForUser(userId: string, publicToken: string, insti
             try { owner = await loadItemOwner(data.item_id) } catch {
                 throw new Error("Your bank connection's status couldn't be confirmed. Please refresh Connected accounts before linking it again.")
             }
-            if (owner === userId) return
+            if (owner === userId) return data.item_id
             if (owner != null) throw new BankConnectionOwnershipError()
         }
         if (!existing.some((item) => item.itemId === data.item_id)) {
@@ -39,4 +39,5 @@ export async function linkBankForUser(userId: string, publicToken: string, insti
         }
         throw error
     }
+    return data.item_id
 }
