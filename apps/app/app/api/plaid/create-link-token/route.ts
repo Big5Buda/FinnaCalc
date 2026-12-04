@@ -14,6 +14,8 @@ const PRODUCT_MAP: Record<string, Products> = {
     transactions: Products.Transactions,
 }
 
+const PLAID_IOS_RETURN_URL = "https://app.finnacalc.com/plaid/ios-oauth"
+
 export async function POST(req: Request) {
     if (!isPlaidConfigured()) {
         return NextResponse.json(
@@ -25,9 +27,11 @@ export async function POST(req: Request) {
     // Default to investments so the existing portfolio card (which posts no
     // body) keeps working unchanged.
     let product = "investments"
+    let isNativeIOS = false
     try {
         const body = await req.json()
         if (body?.product && PRODUCT_MAP[body.product]) product = body.product
+        isNativeIOS = body?.platform === "ios"
     } catch {
         /* no body → keep default */
     }
@@ -56,6 +60,12 @@ export async function POST(req: Request) {
                 }, { status: 409 })
             }
         }
+        const redirectURI = product === "transactions" && isNativeIOS
+            ? process.env.PLAID_IOS_REDIRECT_URI?.trim() : undefined
+        if (redirectURI && redirectURI !== PLAID_IOS_RETURN_URL) {
+            return NextResponse.json({ error: "iOS bank sign-in is unavailable. Please try again later." }, { status: 503 })
+        }
+
         const client = getPlaidClient()
         const response = await client.linkTokenCreate({
             user: { client_user_id: userId! },
@@ -63,6 +73,7 @@ export async function POST(req: Request) {
             products: [PRODUCT_MAP[product]],
             country_codes: [CountryCode.Us],
             language: "en",
+            ...(redirectURI ? { redirect_uri: redirectURI } : {}),
             ...(product === "transactions" ? { transactions: { days_requested: 730 } } : {}),
         })
         return NextResponse.json({ link_token: response.data.link_token })

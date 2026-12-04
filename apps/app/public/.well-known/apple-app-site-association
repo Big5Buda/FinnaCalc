@@ -1,0 +1,10 @@
+{
+  "applinks": {
+    "details": [
+      {
+        "appIDs": ["73ZXCGB2HV.com.finnacalc.FinnaCalcIOS"],
+        "components": [{ "/": "/plaid/ios-oauth" }]
+      }
+    ]
+  }
+}

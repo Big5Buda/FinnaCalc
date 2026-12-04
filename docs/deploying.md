@@ -233,6 +233,47 @@ quotas, and brokerage trading authorization in their existing paths. After
 deployment, verify the owner access response and the bank allowance without
 creating a Plaid Item or making a purchase.
 
+## Native iOS bank OAuth
+
+The candidate return URI is `https://app.finnacalc.com/plaid/ios-oauth`. Deploy
+the exact path and its static association file on the app host. Verify that
+`https://app.finnacalc.com/.well-known/apple-app-site-association` serves HTTP 200
+as JSON without a redirect and that Apple's association CDN reports the same
+path and signed application identifier. The browser fallback is static and does
+not read or forward the OAuth state.
+
+1. In the [Plaid Dashboard](https://dashboard.plaid.com/), use the existing
+   FinnaCalc team and verify its Production or eligible Trial access, Transactions
+   entitlement, and OAuth status for Bank of America, Wells Fargo, and Capital One.
+   Complete the requested Link use-case description and any applicable OAuth
+   registration in Compliance Center. Under **Build → API → Allowed redirect
+   URIs**, add the exact URI above and save it. Do not use the marketing host, a
+   URL with query parameters, a trailing slash, or a custom URL scheme. See
+   [Plaid's iOS OAuth requirements](https://plaid.com/docs/link/ios/#set-up-universal-links).
+2. On the Apple Developer account, enable Associated Domains for the existing
+   FinnaCalc iOS App ID and obtain a profile containing that entitlement. Build
+   the app with `FINNA_PLAID_IOS_OAUTH=YES`. Verify the signed application identifier
+   and the `applinks:app.finnacalc.com` entitlement. The usual build remains
+   available with the existing profile and omits the iOS Transactions hint.
+3. After the host, Dashboard, and signing checks, set the backend's optional
+   `PLAID_IOS_REDIRECT_URI` to the exact registered URI. It adds `redirect_uri`
+   only to the existing authenticated iOS Transactions Link-token request. Leave
+   it unset to keep existing clients and deployments on their current behavior.
+   Verify OAuth return, success exchange and cancellation with an isolated Sandbox
+   [First Platypus Bank OAuth App2App fixture](https://plaid.com/docs/link/oauth/#app-to-app-authentication)
+   on a signed iPhone before approving a real institution test.
+4. Use the matching Plaid Production credentials through the backend's secret
+   store when the owner approves real traffic. Set `PLAID_ENV=production` only
+   for that approved deployment with a separate Item store/account scope and an
+   isolated app cache, or after a reviewed environment-aware transition. Sandbox
+   access tokens do not work in Production. The current Plaid Item and native
+   cached balance/transaction stores are scoped by signed-in account without a
+   Plaid environment key. Keep the Sandbox fixture deployment, store and app
+   test identity intact. Switching the shared backend in place can break Sandbox
+   refresh, consume real connection slots with Sandbox Items, and leave mock
+   balances in the app cache. Do not delete or migrate Items or reset manual
+   budgets to enable OAuth. See [Plaid's environment glossary](https://plaid.com/docs/quickstart/glossary/).
+
 ## Optional brokerage execution release
 
 Execution routes remain disabled unless `SNAPTRADE_TRADING_RELEASE_APPROVED=true`
