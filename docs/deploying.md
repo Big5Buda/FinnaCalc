@@ -217,6 +217,22 @@ access, and changes no brokerage ownership, consent or trading execution gate.
 and Vary: Authorization. Native may reflect this server grant; local preview choices
 cannot change it. Rebuild/redeploy production to apply or revoke operator config.
 
+## Native developer plan preview
+
+Set `FINNACALC_DEVELOPER_PREVIEW_USER_IDS` in the app backend environment to the
+exact verified Supabase UUIDs of authorized test owners. This is a separate
+server-only opt-in. Leave the existing investing, bank and AI allowlists in
+place for their existing uses. The native Debug selector uses the caller's
+`planPreviewAccess` from `/api/access/developer`. The preview header applies
+only to verified owners and only in the participating feature routes.
+
+Developer and Pro use the same preview. Both include up to five bank connections
+for testing. Budgeting Plus preview includes two, and paid customer limits still
+follow verified add-ons. Preview requests leave purchases, AI consent, report
+quotas, and brokerage trading authorization in their existing paths. After
+deployment, verify the owner access response and the bank allowance without
+creating a Plaid Item or making a purchase.
+
 ## Optional brokerage execution release
 
 Execution routes remain disabled unless `SNAPTRADE_TRADING_RELEASE_APPROVED=true`

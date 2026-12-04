@@ -2,7 +2,7 @@ import { entitlementIsActive, loadEntitlement } from "./billing-entitlements"
 import { loadActiveAppleGrants } from "./apple-entitlement-store"
 import type { AppleProductKind } from "./apple-subscriptions"
 import { randomUUID } from "node:crypto"
-import { developerInvestingAccess } from "./developer-access"
+import { developerInvestingAccess, developerPreviewTier } from "./developer-access"
 
 export type PaidFeature = "budgeting" | "investing"
 
@@ -17,8 +17,14 @@ export function tierAllows(tier: AppleProductKind, feature: PaidFeature): boolea
 }
 
 /** Server-authoritative access; no request body can supply its own plan. */
-export async function paidFeatureError(userId: string | null, feature: PaidFeature): Promise<Response | null> {
+function planRequired(feature: PaidFeature) {
+    return Response.json({ error: `An active ${feature === "budgeting" ? "Budgeting Plus" : "Investing Plus"} or FinnaCalc Pro subscription is required.` }, { status: 403 })
+}
+
+export async function paidFeatureError(userId: string | null, feature: PaidFeature, headers?: Headers): Promise<Response | null> {
     if (!userId) return Response.json({ error: "Sign in to use your subscription." }, { status: 401 })
+    const preview = developerPreviewTier(userId, headers)
+    if (preview) return preview !== "free" && tierAllows(preview, feature) ? null : planRequired(feature)
     // Dedicated server-authorized investing access does not fabricate a paid
     // tier and never trusts a client DEBUG/developer selection.
     if (feature === "investing" && developerInvestingAccess(userId)) return null
@@ -44,5 +50,5 @@ export async function paidFeatureError(userId: string | null, feature: PaidFeatu
         return Response.json({ code: "entitlement_unavailable", requestId,
             error: "Subscription access could not be verified. Try again shortly; if this continues, contact support with the reference." }, { status: 503 })
     }
-    return Response.json({ error: `An active ${feature === "budgeting" ? "Budgeting Plus" : "Investing Plus"} or FinnaCalc Pro subscription is required.` }, { status: 403 })
+    return planRequired(feature)
 }

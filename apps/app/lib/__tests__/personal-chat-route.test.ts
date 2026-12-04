@@ -83,8 +83,8 @@ it("developer: an unlocked client snapshot is used only when the server also aut
 it("a locked list cannot grant: unlisted topics are still checked by the server", async () => {
     m.access.mockResolvedValue(new Response("denied", {status: 403}))
     await POST(request({requested: ["budgeting", "investing"], locked: ["investing"], budget: "PRIVATE_SECRET"}))
-    expect(m.access).toHaveBeenCalledWith("user", "budgeting")
-    expect(m.access).not.toHaveBeenCalledWith("user", "investing")
+    expect(m.access).toHaveBeenCalledWith("user", "budgeting", expect.any(Headers))
+    expect(m.access).not.toHaveBeenCalledWith("user", "investing", expect.any(Headers))
     expect(m.stream.mock.calls[0][0].system).not.toContain("PRIVATE_SECRET")
 })
 it("model/provider questions get the fixed redirect without a model call or entitlement lookup", async () => {

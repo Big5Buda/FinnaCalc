@@ -34,7 +34,7 @@ export async function POST(req: NextRequest) {
             userId: session.userId,
             userSecret: session.userSecret,
         })
-        const scope = await brokerageReadScope(appUserId, session, Array.isArray(data) ? data : undefined, countedScope)
+        const scope = await brokerageReadScope(appUserId, session, Array.isArray(data) ? data : undefined, countedScope, req.headers)
         if ("denied" in scope) return scope.denied
         // Over the limit, only the counted connection is refreshed.
         const active = (Array.isArray(data) ? data : []).filter((c: any) => c?.id && !c?.disabled

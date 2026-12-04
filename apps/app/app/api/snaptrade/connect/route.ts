@@ -95,7 +95,8 @@ export async function POST(req: NextRequest) {
                     throw new TradingError("trading_permission_required", "Use the explicit trading upgrade for an existing view-only connection.", 409)
             }
         } else {
-            const denied = await brokerageLimitError(appUserId, session, connections, true)
+            const denied = await brokerageLimitError(appUserId, session, connections, true,
+                access === "read" ? req.headers : undefined)
             if (denied) return denied
         }
 

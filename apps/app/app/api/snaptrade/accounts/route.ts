@@ -71,7 +71,7 @@ export async function GET(req: NextRequest) {
             clearLegacySnapTradeCookie(res)
             return res
         }
-        const scope = await brokerageReadScope(appUserId, session, undefined, wantsCountedScope(req.url))
+        const scope = await brokerageReadScope(appUserId, session, undefined, wantsCountedScope(req.url), req.headers)
         if ("denied" in scope) return scope.denied
         // Set only when the plan covers fewer connections than are linked.
         const limitedToConnection = scope.countedConnectionId
@@ -228,7 +228,7 @@ export async function GET(req: NextRequest) {
             totalValue,
             currency,
             ...(limitedToConnection ? { limitedToConnection } : {}),
-        })
+        }, { headers: { "Cache-Control": "private, no-store", Vary: "Authorization, X-FinnaCalc-Plan-Preview" } })
         clearLegacySnapTradeCookie(res)
         return res
     } catch (err: any) {

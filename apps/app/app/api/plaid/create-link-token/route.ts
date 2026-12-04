@@ -33,7 +33,7 @@ export async function POST(req: Request) {
     }
 
     const userId = await verifiedAppUserId(req)
-    const accessError = await plaidFeatureError(userId, product === "investments" ? "investing" : "budgeting")
+    const accessError = await plaidFeatureError(userId, product === "investments" ? "investing" : "budgeting", req.headers)
     if (accessError) return accessError
 
     const cleanupError = await connectionLinkGuard(userId!)
@@ -41,7 +41,7 @@ export async function POST(req: Request) {
 
     try {
         if (product !== "investments") {
-            const [items, allowance] = await Promise.all([loadItems(userId!), bankConnectionAllowance(userId!)])
+            const [items, allowance] = await Promise.all([loadItems(userId!), bankConnectionAllowance(userId!, req.headers)])
             if (items.length >= allowance) {
                 // The code, not the sentence, is what the app branches on.
                 // Both the limit and a connection owned by another account

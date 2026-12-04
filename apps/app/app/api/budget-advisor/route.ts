@@ -130,7 +130,7 @@ export async function POST(req: Request) {
 
     const userId = await verifiedAppUserId(req)
     if (!userId) return problem("Sign in to generate a budget report.", 401)
-    const access = await paidFeatureError(userId, "budgeting")
+    const access = await paidFeatureError(userId, "budgeting", req.headers)
     const paid = access === null
     if (access && (access.status !== 403 || body.depth === "deep" || Array.isArray(body.findings))) return access
     const entitlementChanged = () => problem("Your subscription changed while this report was running. Tap Refresh to try again.", 409)

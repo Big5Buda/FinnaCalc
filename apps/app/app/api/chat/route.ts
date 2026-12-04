@@ -89,7 +89,7 @@ export async function POST(req: Request) {
     if (!process.env.GOOGLE_GENERATIVE_AI_API_KEY) {
         return new Response("Chatbot is temporarily unavailable.", { status: 503 });
     }
-    const context = body.personalContext === undefined ? "" : await personalChatContext(body.personalContext, userId);
+    const context = body.personalContext === undefined ? "" : await personalChatContext(body.personalContext, userId, req.headers);
     if (context instanceof Response) return context;
     // The Portfolio Analysis thread seeds its opening turn with a fixed phrase
     // (PortfolioAnalyticsViews.seedChatContext). It is the one surface fed a

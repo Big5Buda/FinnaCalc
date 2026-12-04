@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server"
 import { verifiedAppUserId } from "@/lib/supabase-auth"
 import { isPlaidConfigured } from "@/lib/plaid"
 import { plaidFeatureError } from "@/lib/plaid-feature-access"
-import { bankConnectionAllowance, INCLUDED_BANK_CONNECTIONS } from "@/lib/bank-allowance"
+import { bankConnectionAllowance, INCLUDED_BANK_CONNECTIONS, previewBankConnectionAllowance } from "@/lib/bank-allowance"
 import { loadItems } from "@/lib/plaid-items"
 
 /**
@@ -29,10 +29,12 @@ export async function GET(req: NextRequest) {
         return NextResponse.json({ error: "Bank connections aren't configured." }, { status: 503 })
     }
     const userId = await verifiedAppUserId(req)
-    const accessError = await plaidFeatureError(userId, "budgeting")
+    const accessError = await plaidFeatureError(userId, "budgeting", req.headers)
     if (accessError) return accessError
     try {
-        const [items, allowance] = await Promise.all([loadItems(userId!), bankConnectionAllowance(userId!)])
+        const [items, allowance] = await Promise.all([loadItems(userId!), bankConnectionAllowance(userId!, req.headers)])
+        const preview = previewBankConnectionAllowance(userId!, req.headers)
+        const included = preview ?? INCLUDED_BANK_CONNECTIONS
         return NextResponse.json({
             // Oldest first. Anything past the included two is what an
             // add-on is paying for, which is the only honest way to answer
@@ -41,11 +43,12 @@ export async function GET(req: NextRequest) {
                 itemId: item.itemId,
                 institution: item.institution,
                 linkedAt: item.linkedAt ?? null,
-                includedInPlan: index < INCLUDED_BANK_CONNECTIONS,
+                includedInPlan: preview !== undefined || index < included,
             })),
             allowance,
-            included: INCLUDED_BANK_CONNECTIONS,
-        })
+            included,
+            developerPreview: preview !== undefined,
+        }, { headers: { "Cache-Control": "private, no-store", Vary: "Authorization, X-FinnaCalc-Plan-Preview" } })
     } catch (err: any) {
         return NextResponse.json({ error: err?.message || "Bank connections couldn't be read." }, { status: 500 })
     }
