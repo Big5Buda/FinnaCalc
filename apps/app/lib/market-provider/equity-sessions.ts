@@ -19,6 +19,12 @@ export function equityClock(time: number) {
     return { day: `${parts.year}-${parts.month}-${parts.day}`, minute: Number(parts.hour) * 60 + Number(parts.minute) }
 }
 
+// The holiday table above is only authoritative for these years. Outside them a
+// weekday holiday would read as a session, so callers that must not guess check this.
+export function equityCalendarCovers(day: string): boolean {
+    return /^\d{4}-\d{2}-\d{2}$/.test(day) && day >= "2026-01-01" && day <= "2028-12-31"
+}
+
 export function equityCloseMinute(day: string): number | null {
     const weekday = new Date(day + "T12:00:00Z").getUTCDay()
     if (!Number.isFinite(weekday) || weekday === 0 || weekday === 6 || holidays.has(day)) return null

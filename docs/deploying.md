@@ -49,6 +49,28 @@ NEXT_PUBLIC_SITE_ORIGIN=https://www.finnacalc.com
 when the site is built, not per request. Change it and redeploy, or nothing
 happens.
 
+## Full-market rankings (Massive)
+
+`GET /api/market-rankings` serves the top three most active, gainers and losers
+among listed common stocks and ADRs (Massive types `CS`, `ADRC`; REITs list as
+`CS`; ETFs, OTC and unknown tickers excluded). It is **off by default** and is
+not configured in any environment yet:
+
+```
+MASSIVE_MARKET_RANKINGS_ENABLED=      # exactly "true" to enable
+MASSIVE_API_KEY=                      # server only; blank = 503
+MASSIVE_DELAY_MINUTES=15              # the plan's delay, 0–30
+```
+
+During the regular session (on the delayed clock) prices are the snapshot's
+regular-session `day.c` against the previous session's split-adjusted daily
+close. Outside it, the latest final session's adjusted daily close against the
+one before. Volume is the provider's trading-day volume, which includes
+pre-market, after-hours and overnight shares; the response says so in
+`X-Finna-Volume-Scope`. Anything stale, partial, paged or unverifiable answers
+503 rather than a partial leaderboard. Results are cached server-side for 45s;
+failures are never cached.
+
 ## AI transcript retention
 
 Before releasing the 30-day AI transcript policy, apply
