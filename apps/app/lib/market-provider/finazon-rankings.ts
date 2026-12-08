@@ -7,7 +7,7 @@ import {
 import type { FinazonMarket, HistoryReading } from "./finazon"
 
 /**
- * Most active, gainers and losers for GET /api/market-rankings, ranked among a
+ * Most active, movers, gainers and losers for GET /api/market-rankings, ranked among a
  * FIXED set of six liquid U.S. stocks from the existing paid Finazon feed. It is
  * not a full-market leaderboard and never claims to be one: the response carries
  * `scope` naming the provider, the six symbols and the volume basis.
@@ -19,9 +19,11 @@ import type { FinazonMarket, HistoryReading } from "./finazon"
  * equity-sessions (holidays, early closes).
  *
  * All six are compared at ONE common cutoff on ONE session date, never mixed:
- * - price: the close of the bar ending at the cutoff;
+ * - price: the close of the bar ending at the cutoff, emitted on every row as
+ *   `price` (never a provider spot quote, so it always matches `changePct`);
  * - previous close: the closing bar of the prior valid session, from the same
- *   series (one response, one split basis);
+ *   series (one response, one split basis). Both closes must be finite and
+ *   positive or the session cannot rank;
  * - volume: the provider-reported share volume of every split-adjusted
  *   5-minute bar from the 09:30 open through the cutoff. Every opening
  *   timestamp must be present with a finite, non-negative volume; a measured
@@ -39,7 +41,11 @@ export type RankingScope = { provider: "finazon-basic"; symbols: string[]; volum
 export const rankingScope = (): RankingScope =>
     ({ provider: "finazon-basic", symbols: [...RANKED_SYMBOLS], volumeBasis: "regular-session-feed" })
 
-export type RankingRow = { symbol: string; name: string | null; volume: number | null; changePct: number | null }
+/**
+ * `price` is the close at the shared cutoff `asOf`, the same value `changePct`
+ * is computed from. Added after the first release: clients decode it as optional.
+ */
+export type RankingRow = { symbol: string; name: string | null; volume: number | null; changePct: number | null; price: number }
 export type MarketRankings = {
     sessionDate: string
     asOf: string
@@ -47,13 +53,15 @@ export type MarketRankings = {
     delayMinutes: number
     session: "intraday" | "closed"
     mostActive: RankingRow[]
+    /** Largest absolute nonzero change first, either sign. Added after the first release: optional for clients. */
+    movers: RankingRow[]
     gainers: RankingRow[]
     losers: RankingRow[]
     scope: RankingScope
 }
 export type RankingMarket = Pick<FinazonMarket, "cachedHistory" | "history">
 export type RankingCandidate = { day: string; prior: string; close: number; live: boolean }
-type Measured = { symbol: string; volume: number; changePct: number }
+type Measured = { symbol: string; volume: number; changePct: number; price: number }
 type Verdict = { sessionDate: string; session: MarketRankings["session"]; asOf: number; rows: Measured[] }
 type Env = Readonly<Record<string, string | undefined>>
 
@@ -67,6 +75,7 @@ const HISTORY_ROWS = 1000
 const DAY_MS = 86_400_000
 
 const ascii = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0)
+const positive = (value: number) => Number.isFinite(value) && value > 0
 
 /** Complete regular-session 5-minute bars of `day`, keyed by opening minute (ET). */
 function sessionBars(series: readonly MarketBar[], day: string, now: number): Map<number, MarketBar> {
@@ -136,10 +145,10 @@ export function evaluateSession(symbols: readonly string[], series: readonly (re
             last = bar
         }
         const previous = closingBar(series[index], candidate.prior, now)
-        if (!last || !previous) return null
+        if (!last || !previous || !positive(last.c) || !positive(previous.c)) return null
         const changePct = (last.c / previous.c - 1) * 100
         if (!Number.isFinite(volume) || !Number.isFinite(changePct)) return null
-        rows.push({ symbol: symbols[index], volume, changePct })
+        rows.push({ symbol: symbols[index], volume, changePct, price: last.c })
     }
     return { sessionDate: candidate.day, session: cutoff === candidate.close ? "closed" : "intraday", asOf, rows }
 }
@@ -148,6 +157,8 @@ export function rankRows<T extends { symbol: string; volume: number; changePct: 
     return {
         mostActive: rows.filter(row => row.volume > 0)
             .sort((a, b) => b.volume - a.volume || ascii(a.symbol, b.symbol)).slice(0, LIST_SIZE),
+        movers: rows.filter(row => row.changePct !== 0)
+            .sort((a, b) => Math.abs(b.changePct) - Math.abs(a.changePct) || ascii(a.symbol, b.symbol)).slice(0, LIST_SIZE),
         gainers: rows.filter(row => row.changePct > 0)
             .sort((a, b) => b.changePct - a.changePct || ascii(a.symbol, b.symbol)).slice(0, LIST_SIZE),
         losers: rows.filter(row => row.changePct < 0)
@@ -158,13 +169,14 @@ export function rankRows<T extends { symbol: string; volume: number; changePct: 
 function present(verdict: Verdict): MarketRankings {
     const ranked = rankRows(verdict.rows)
     const named = (rows: Measured[]): RankingRow[] => rows.map(row =>
-        ({ symbol: row.symbol, name: symbolProfile(row.symbol)?.name ?? null, volume: row.volume, changePct: row.changePct }))
+        ({ symbol: row.symbol, name: symbolProfile(row.symbol)?.name ?? null, volume: row.volume, changePct: row.changePct, price: row.price }))
     return {
         sessionDate: verdict.sessionDate,
         asOf: new Date(verdict.asOf).toISOString(),
         delayMinutes: 0,
         session: verdict.session,
         mostActive: named(ranked.mostActive),
+        movers: named(ranked.movers),
         gainers: named(ranked.gainers),
         losers: named(ranked.losers),
         scope: rankingScope(),

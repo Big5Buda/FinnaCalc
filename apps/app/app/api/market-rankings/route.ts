@@ -3,8 +3,9 @@ import { MarketUnavailable } from "@/lib/market-provider/acquisition"
 import { sharedMarketRankings } from "@/lib/market-provider/finazon-rankings"
 import { productionMarket } from "@/lib/market-provider/production"
 
-// Most active / gainers / losers among a fixed set of six liquid U.S. stocks,
-// from the existing Finazon feed. Clients opt in with ?scope=finazon-basic:
+// Most active / movers / gainers / losers among a fixed set of six liquid U.S.
+// stocks, from the existing Finazon feed, each row priced at the shared cutoff.
+// Clients opt in with ?scope=finazon-basic:
 // older builds label this route's volume as extended-hours trading-day volume,
 // so without the opt-in it keeps answering 503 and acquires nothing.
 // See docs/deploying.md.

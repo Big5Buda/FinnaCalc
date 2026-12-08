@@ -5,7 +5,7 @@ import { candleRequest } from "../market-provider/candle-response"
 import { easternInstant, equityCloseMinute } from "../market-provider/equity-sessions"
 import { FinazonMarket } from "../market-provider/finazon"
 import {
-    finazonMarketRankings, rankingCandidates, rankRows, RANKED_SYMBOLS, sharedMarketRankings,
+    evaluateSession, finazonMarketRankings, rankingCandidates, rankRows, RANKED_SYMBOLS, sharedMarketRankings,
 } from "../market-provider/finazon-rankings"
 
 const routeMarket = vi.hoisted(() => ({ current: null as unknown }))
@@ -128,6 +128,28 @@ describe("market rankings sessions", () => {
         expect(symbols(ranked.mostActive)).toEqual(["D", "A", "B"])
         expect(symbols(ranked.gainers)).toEqual(["D", "B", "b"])
         expect(symbols(ranked.losers)).toEqual(["A"])
+        // Movers: either sign by magnitude, a zero change never moves, ASCII among equal magnitudes.
+        expect(symbols(ranked.movers)).toEqual(["D", "A", "B"])
+    })
+
+    it("ranks movers by absolute change with signs kept, ties by ASCII ticker, three at most", () => {
+        const ranked = rankRows([
+            { symbol: "UP1", volume: 1, changePct: 1.5 }, { symbol: "DN2", volume: 1, changePct: -2.5 },
+            { symbol: "TIE", volume: 1, changePct: 2.5 }, { symbol: "ZERO", volume: 1, changePct: 0 },
+            { symbol: "NEG0", volume: 1, changePct: -0 }, { symbol: "DN1", volume: 1, changePct: -0.25 },
+            { symbol: "BIG", volume: 1, changePct: -9 },
+        ])
+        expect(ranked.movers.map(row => [row.symbol, row.changePct])).toEqual([["BIG", -9], ["DN2", -2.5], ["TIE", 2.5]])
+        expect(symbols(ranked.gainers)).toEqual(["TIE", "UP1"])
+        expect(symbols(ranked.losers)).toEqual(["BIG", "DN2", "DN1"])
+        for (const row of ranked.gainers) expect(row.changePct).toBeGreaterThan(0)
+        for (const row of ranked.losers) expect(row.changePct).toBeLessThan(0)
+    })
+
+    it("leaves every price-move group empty when nothing moved", () => {
+        const ranked = rankRows([{ symbol: "A", volume: 3, changePct: 0 }, { symbol: "B", volume: 0, changePct: -0 }])
+        expect(ranked).toEqual({ mostActive: [{ symbol: "A", volume: 3, changePct: 0 }], movers: [], gainers: [], losers: [] })
+        expect(rankRows([])).toEqual({ mostActive: [], movers: [], gainers: [], losers: [] })
     })
 })
 
@@ -143,14 +165,21 @@ describe("market rankings evidence", () => {
         expect(result.scope).toEqual({ provider: "finazon-basic", symbols: SIX, volumeBasis: "regular-session-feed" })
         // 17 bars 09:30..10:50; extended-hours bars and AAPL's 10:55 print are outside the cutoff.
         expect(result.mostActive).toEqual([
-            { symbol: "MSFT", name: "Microsoft Corp.", volume: 1020, changePct: expect.closeTo(-3, 9) },
-            { symbol: "AAPL", name: "Apple Inc.", volume: 850, changePct: expect.closeTo(3, 9) },
-            { symbol: "AMZN", name: "Amazon.com Inc.", volume: 680, changePct: expect.closeTo(1, 9) },
+            { symbol: "MSFT", name: "Microsoft Corp.", volume: 1020, changePct: expect.closeTo(-3, 9), price: 97 },
+            { symbol: "AAPL", name: "Apple Inc.", volume: 850, changePct: expect.closeTo(3, 9), price: 103 },
+            { symbol: "AMZN", name: "Amazon.com Inc.", volume: 680, changePct: expect.closeTo(1, 9), price: 101 },
         ])
         expect(symbols(result.gainers)).toEqual(["AAPL", "NVDA", "AMZN"])
         expect(symbols(result.losers)).toEqual(["MSFT", "GOOGL"])
-        for (const list of [result.mostActive, result.gainers, result.losers])
+        // AAPL and MSFT move by the same magnitude in opposite directions: ASCII decides, signs survive.
+        expect(result.movers.map(row => [row.symbol, row.price])).toEqual([["AAPL", 103], ["MSFT", 97], ["NVDA", 102]])
+        expect(result.movers.map(row => Math.sign(row.changePct!))).toEqual([1, -1, 1])
+        for (const list of [result.mostActive, result.movers, result.gainers, result.losers]) {
             expect(SIX).toEqual(expect.arrayContaining(symbols(list)))
+            // Every price is the cutoff close changePct came from (prior close 100), never AAPL's newer 150 print.
+            for (const row of list) expect(row.changePct).toBeCloseTo((row.price / 100 - 1) * 100, 9)
+        }
+        expect(result.mostActive.find(row => row.symbol === "AAPL")!.price).toBe(103)
     })
 
     it("serves the latest completed session outside hours and the early close on a holiday", async () => {
@@ -160,7 +189,8 @@ describe("market rankings evidence", () => {
         await h.prime(SATURDAY)
         const weekend = await h.run(SATURDAY)
         expect(weekend).toMatchObject({ sessionDate: "2026-12-04", session: "closed", asOf: "2026-12-04T21:00:00.000Z" })
-        expect(weekend.mostActive[0]).toEqual({ symbol: "NVDA", name: "NVIDIA Corp.", volume: 99 * 78, changePct: expect.closeTo(10, 9) })
+        expect(weekend.mostActive[0]).toEqual({ symbol: "NVDA", name: "NVIDIA Corp.", volume: 99 * 78, changePct: expect.closeTo(10, 9), price: 110 })
+        expect(weekend.movers).toEqual([weekend.mostActive[0]])
         expect(symbols(weekend.mostActive)).toEqual(["NVDA", "AAPL", "AMZN"])
         expect(weekend.losers).toEqual([])
 
@@ -169,7 +199,9 @@ describe("market rankings evidence", () => {
         await x.prime(holiday)
         const result = await x.run(holiday)
         expect(result).toMatchObject({ sessionDate: "2026-12-24", session: "closed", asOf: "2026-12-24T18:00:00.000Z" })
-        expect(result.losers).toEqual([{ symbol: "JPM", name: "JPMorgan Chase & Co.", volume: 420, changePct: expect.closeTo(-5, 9) }])
+        expect(result.losers).toEqual([{ symbol: "JPM", name: "JPMorgan Chase & Co.", volume: 420, changePct: expect.closeTo(-5, 9), price: 95 }])
+        expect(result.movers).toEqual(result.losers)
+        expect(result.gainers).toEqual([])
     })
 
     it("never compares mixed sessions at the open", async () => {
@@ -216,6 +248,38 @@ describe("market rankings evidence", () => {
         const later = MON_1102 + 60_000
         await noPrior.prime(later)
         await expect(noPrior.run(later)).rejects.toMatchObject({ reason: "upstream" })
+    }, 15_000) // five full fixtures: CPU-bound, and slow only under a parallel full-suite run
+
+    it("requires a finite positive close at the cutoff and at the prior close", async () => {
+        // The adapter drops a non-positive print, so it is a gap: the shared cutoff steps back for all six.
+        const h = harness(weekFeed(monday(660, { JPM: { last: 0 } })))
+        await h.prime(MON_1102)
+        const result = await h.run(MON_1102)
+        expect(result).toMatchObject({ sessionDate: "2026-12-07", session: "intraday", asOf: "2026-12-07T15:55:00.000Z" })
+        for (const list of [result.mostActive, result.movers, result.gainers, result.losers])
+            for (const row of list) expect(row.price).toBeGreaterThan(0)
+
+        // Evaluation itself refuses non-positive or non-finite closes on either side of the change.
+        const bars = (day: string, closes: Record<number, number>) => Object.entries(closes).map(([minute, c]) =>
+            ({ t: new Date(easternInstant(day, Number(minute))!).toISOString(), o: c, h: c, l: c, c, v: 10 }))
+        const candidate = rankingCandidates(SATURDAY)[0]
+        const series = (friday: number, thursday: number) => [
+            ...bars("2026-12-03", { 955: thursday }),
+            ...bars("2026-12-04", Object.fromEntries(Array.from({ length: 78 }, (_, i) => [570 + i * 5, friday]))),
+        ]
+        const verdict = evaluateSession(["AAPL"], [series(104, 100)], candidate, SATURDAY)
+        expect(verdict?.rows).toEqual([{ symbol: "AAPL", volume: 780, changePct: expect.closeTo(4, 9), price: 104 }])
+        for (const [friday, thursday] of [[0, 100], [-5, 100], [Infinity, 100], [Number.NaN, 100], [104, 0], [104, -1], [104, Infinity]])
+            expect(evaluateSession(["AAPL"], [series(friday, thursday)], candidate, SATURDAY)).toBeNull()
+    })
+
+    it("leaves movers, gainers and losers empty for an all-flat session but keeps volume", async () => {
+        const still = harness(feedOf({ "2026-12-03": flat(), "2026-12-04": flat() }))
+        await still.prime(SATURDAY)
+        const quiet = await still.run(SATURDAY)
+        expect(quiet).toMatchObject({ sessionDate: "2026-12-04", movers: [], gainers: [], losers: [] })
+        expect(symbols(quiet.mostActive)).toEqual(["AAPL", "AMZN", "GOOGL"])
+        expect(quiet.mostActive.map(row => [row.changePct, row.price])).toEqual([[0, 100], [0, 100], [0, 100]])
     })
 
     it("does not rank a partial session older than 15 minutes", async () => {
@@ -333,9 +397,19 @@ describe("GET /api/market-rankings", () => {
         expect(response.headers.get("X-Finna-Volume-Scope")).toBe("regular-session-feed")
         expect(response.headers.get("Cache-Control")).toBe("no-store")
         const body = await response.json()
-        expect(Object.keys(body).sort()).toEqual(["asOf", "delayMinutes", "gainers", "losers", "mostActive", "scope", "session", "sessionDate"])
+        // Additive only: every field older clients decode is unchanged, `movers` and `price` are new.
+        expect(Object.keys(body).sort()).toEqual(["asOf", "delayMinutes", "gainers", "losers", "mostActive", "movers", "scope", "session", "sessionDate"])
+        expect(body).toMatchObject({ sessionDate: "2026-12-07", session: "intraday", asOf: "2026-12-07T16:00:00.000Z", delayMinutes: 0 })
         expect(body.scope).toEqual({ provider: "finazon-basic", symbols: SIX, volumeBasis: "regular-session-feed" })
-        expect(Object.keys(body.mostActive[0]).sort()).toEqual(["changePct", "name", "symbol", "volume"])
+        for (const list of ["mostActive", "movers", "gainers", "losers"]) {
+            for (const row of body[list]) {
+                expect(Object.keys(row).sort()).toEqual(["changePct", "name", "price", "symbol", "volume"])
+                expect(Number.isFinite(row.price) && row.price > 0).toBe(true)
+            }
+        }
+        expect(body.mostActive.map((row: { symbol: string; volume: number }) => [row.symbol, row.volume]))
+            .toEqual([["MSFT", 1080], ["AAPL", 900], ["AMZN", 720]])
+        expect(body.movers.map((row: { symbol: string }) => row.symbol)).toEqual(["AAPL", "MSFT", "NVDA"])
     })
 
     it("answers 429 rankings_warming with Retry-After while warming and 503 otherwise", async () => {
