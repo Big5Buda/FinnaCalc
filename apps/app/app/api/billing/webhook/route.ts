@@ -1,17 +1,7 @@
 import { NextRequest, NextResponse } from "next/server"
 import type Stripe from "stripe"
-import {
-    getStripe,
-    getWebhookSecret,
-    intervalForPriceId,
-    isStripeConfigured,
-    tierForPriceId,
-} from "@/lib/stripe"
-import {
-    findUserIdByCustomer,
-    upsertEntitlement,
-    type EntitlementRow,
-} from "@/lib/billing-entitlements"
+import { getStripe, getWebhookSecret, isStripeConfigured } from "@/lib/stripe"
+import { currentSubscription, recordStripeSubscription } from "@/lib/stripe-subscription-sync"
 
 // Signature verification needs the raw request body, and the stripe SDK needs
 // Node APIs — keep this off the edge runtime.
@@ -22,8 +12,12 @@ export const runtime = "nodejs"
 // this route writes.
 //
 // Configure the endpoint in the Stripe Dashboard (or `stripe listen` locally)
-// for: checkout.session.completed, customer.subscription.updated,
-// customer.subscription.deleted.
+// for: checkout.session.completed, customer.subscription.created,
+// customer.subscription.updated, customer.subscription.deleted.
+//
+// Every event is applied by reading the subscription back from Stripe, so a
+// late, duplicated or out-of-order delivery records Stripe's current state
+// rather than the state at the time the event was sent.
 export async function POST(req: NextRequest) {
     if (!isStripeConfigured) {
         return NextResponse.json({ error: "Stripe isn't configured." }, { status: 503 })
@@ -52,18 +46,21 @@ export async function POST(req: NextRequest) {
                         ? session.subscription
                         : session.subscription?.id
                 if (!appUserId || !subscriptionId) break
-                const sub = await getStripe().subscriptions.retrieve(subscriptionId)
-                await recordSubscription(sub, appUserId)
+                const observedAt = new Date()
+                const current = await currentSubscription(subscriptionId)
+                if (current) await recordStripeSubscription(current.sub, appUserId, observedAt)
                 break
             }
-            case "customer.subscription.updated": {
-                const sub = event.data.object as Stripe.Subscription
-                await recordSubscription(sub, null)
-                break
-            }
+            case "customer.subscription.created":
+            case "customer.subscription.updated":
             case "customer.subscription.deleted": {
                 const sub = event.data.object as Stripe.Subscription
-                await recordSubscription(sub, null, "canceled")
+                const observedAt = new Date()
+                const current = await currentSubscription(sub.id)
+                // A subscription Stripe no longer returns is gone: record the
+                // event's own copy as canceled so the plan ends.
+                if (current) await recordStripeSubscription(current.sub, null, observedAt)
+                else await recordStripeSubscription(sub, null, observedAt, "canceled")
                 break
             }
             default:
@@ -73,60 +70,8 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ received: true })
     } catch (err) {
         // Non-2xx makes Stripe retry with backoff — right for transient DB
-        // trouble, since the upsert is idempotent.
-        console.error("[billing-webhook] failed to process", event.type, err)
+        // trouble, since recording current state is idempotent.
+        console.error("[billing-webhook] failed to process", event.type, (err as { code?: string })?.code ?? "error")
         return NextResponse.json({ error: "Webhook processing failed." }, { status: 500 })
     }
-}
-
-/**
- * Mirrors one subscription into billing_entitlements. `appUserId` comes from
- * checkout's client_reference_id when available; otherwise it's recovered from
- * the subscription metadata, then from the stored Stripe customer id. A
- * canceled subscription keeps its row (status only) so the customer id
- * survives for the portal and any later re-subscribe.
- */
-async function recordSubscription(
-    sub: Stripe.Subscription,
-    appUserId: string | null,
-    forcedStatus?: string
-): Promise<void> {
-    const customerId = typeof sub.customer === "string" ? sub.customer : sub.customer?.id ?? null
-    const userId =
-        appUserId ??
-        (typeof sub.metadata?.app_user_id === "string" && sub.metadata.app_user_id
-            ? sub.metadata.app_user_id
-            : customerId
-              ? await findUserIdByCustomer(customerId)
-              : null)
-    if (!userId) {
-        console.error("[billing-webhook] no app user for subscription", sub.id)
-        return
-    }
-
-    const item = sub.items?.data?.[0]
-    const price = item?.price?.id ?? null
-    const tier = tierForPriceId(price)
-    if (!tier) {
-        console.error("[billing-webhook] unknown price on subscription", sub.id, price)
-        return
-    }
-
-    // current_period_end lives on the subscription in older Stripe API
-    // versions and on the item in newer ones — read whichever is present.
-    const periodEnd =
-        (sub as unknown as { current_period_end?: number }).current_period_end ??
-        (item as unknown as { current_period_end?: number })?.current_period_end ??
-        null
-
-    const row: EntitlementRow = {
-        user_id: userId,
-        stripe_customer_id: customerId,
-        stripe_subscription_id: sub.id,
-        tier,
-        status: forcedStatus ?? sub.status,
-        billing_interval: intervalForPriceId(price),
-        current_period_end: periodEnd ? new Date(periodEnd * 1000).toISOString() : null,
-    }
-    await upsertEntitlement(row)
 }
