@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server"
-import { MarketUnavailable } from "@/lib/market-provider/acquisition"
+import { MarketUnavailable, marketDatabase } from "@/lib/market-provider/acquisition"
 import { sharedMarketRankings } from "@/lib/market-provider/finazon-rankings"
+import { servedDailyRankings } from "@/lib/market-provider/overnight-rankings"
 import { productionMarket } from "@/lib/market-provider/production"
 
 // Most active / movers / gainers / losers among a fixed set of six liquid U.S.
@@ -8,18 +9,36 @@ import { productionMarket } from "@/lib/market-provider/production"
 // Clients opt in with ?scope=finazon-basic:
 // older builds label this route's volume as extended-hours trading-day volume,
 // so without the opt-in it keeps answering 503 and acquires nothing.
-// See docs/deploying.md.
+// ?scope=finazon-daily serves the approved overnight daily snapshot, read-only,
+// once the database gates allow it; until then it answers exactly as
+// finazon-basic. See docs/deploying.md and docs/market-rankings-overnight.md.
 export const dynamic = "force-dynamic"
 
 const UNAVAILABLE = "Rankings are unavailable."
-const SCOPE = "finazon-basic"
+const SCOPES = new Set(["finazon-basic", "finazon-daily"])
 
 function unavailable() {
     return NextResponse.json({ error: UNAVAILABLE }, { status: 503, headers: { "Cache-Control": "no-store" } })
 }
 
 export async function GET(request: NextRequest) {
-    if (request.nextUrl.searchParams.get("scope") !== SCOPE) return unavailable()
+    const scope = request.nextUrl.searchParams.get("scope")
+    if (!scope || !SCOPES.has(scope)) return unavailable()
+    if (scope === "finazon-daily") {
+        try {
+            const daily = await servedDailyRankings(marketDatabase())
+            if (daily) return NextResponse.json(daily, {
+                headers: {
+                    "Cache-Control": "no-store",
+                    "X-Finna-Market-Source": "finazon-v1",
+                    // One split-adjusted daily bar per symbol for the session in sessionDate.
+                    "X-Finna-Volume-Scope": "consolidated-daily",
+                },
+            })
+        } catch (error) {
+            if (!(error instanceof MarketUnavailable)) console.error("[market-rankings] daily", error instanceof Error ? error.message : "unknown failure")
+        }
+    }
     try {
         const body = await sharedMarketRankings(productionMarket())
         return NextResponse.json(body, {

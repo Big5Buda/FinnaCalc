@@ -91,6 +91,13 @@ labelled `closed`. `delayMinutes` is 0 because Finazon promises no fixed delay â
 acquired, otherwise 503 (including when the `time_series` budget is configured
 to zero).
 
+`GET /api/market-rankings?scope=finazon-daily` serves an approved overnight
+daily snapshot across up to 750 stocks once its database gates allow it, and
+otherwise answers exactly as `scope=finazon-basic`. It needs the additive
+`apps/app/supabase/market_rankings_daily.sql` migration, `pg_net`, and the
+bootstrap cron in `apps/app/vercel.json`; every gate ships off. See the
+[overnight rankings runbook](market-rankings-overnight.md).
+
 ## AI transcript retention
 
 Before releasing the 30-day AI transcript policy, apply
