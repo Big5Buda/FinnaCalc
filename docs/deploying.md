@@ -49,27 +49,39 @@ NEXT_PUBLIC_SITE_ORIGIN=https://www.finnacalc.com
 when the site is built, not per request. Change it and redeploy, or nothing
 happens.
 
-## Full-market rankings (Massive)
+## Market rankings (Finazon, fixed six)
 
-`GET /api/market-rankings` serves the top three most active, gainers and losers
-among listed common stocks and ADRs (Massive types `CS`, `ADRC`; REITs list as
-`CS`; ETFs, OTC and unknown tickers excluded). It is **off by default** and is
-not configured in any environment yet:
+`GET /api/market-rankings?scope=finazon-basic` serves the top three most
+active, gainers and losers among a **fixed** set of six liquid U.S. stocks —
+AAPL, AMZN, GOOGL, JPM, MSFT, NVDA — from the existing paid Finazon feed. It is
+not a full-market leaderboard; every response says so in `scope`:
 
 ```
-MASSIVE_MARKET_RANKINGS_ENABLED=      # exactly "true" to enable
-MASSIVE_API_KEY=                      # server only; blank = 503
-MASSIVE_DELAY_MINUTES=15              # the plan's delay, 0–30
+{ "sessionDate": "2026-12-07", "asOf": "2026-12-07T16:00:00.000Z", "delayMinutes": 0,
+  "session": "intraday", "mostActive": [...], "gainers": [...], "losers": [...],
+  "scope": { "provider": "finazon-basic", "symbols": ["AAPL", ...], "volumeBasis": "regular-session-feed" } }
 ```
 
-During the regular session (on the delayed clock) prices are the snapshot's
-regular-session `day.c` against the previous session's split-adjusted daily
-close. Outside it, the latest final session's adjusted daily close against the
-one before. Volume is the provider's trading-day volume, which includes
-pre-market, after-hours and overnight shares; the response says so in
-`X-Finna-Volume-Scope`. Anything stale, partial, paged or unverifiable answers
-503 rather than a partial leaderboard. Results are cached server-side for 45s;
-failures are never cached.
+Without `scope=finazon-basic` the route answers 503 and acquires nothing: older
+iOS builds label this route's volume as extended-hours trading-day volume.
+
+No new environment, account, migration or job. Evidence is the canonical
+split-adjusted 5-minute chart series Stock Detail's 1D view already caches,
+refreshed for missing or lagging symbols as `supporting` demand on the shared
+`time_series` quota (at most `FINAZON_RPM_TIME_SERIES` − 2 calls per request).
+All six are compared at one shared cutoff on one session: price is the close of
+the bar ending at `asOf`, change is against the prior session's closing bar from
+the same series, and volume sums the provider-reported share volume of the
+split-adjusted regular-session bars from 09:30 through `asOf`
+(`X-Finna-Volume-Scope: regular-session-feed` — Finazon's venues, not
+consolidated volume; a later split rescales it like the prices). Every bar must
+be present; a measured zero-volume bar counts as zero. A partial session older than 15 minutes is not ranked;
+until the current session can rank, the latest completed session answers,
+labelled `closed`. `delayMinutes` is 0 because Finazon promises no fixed delay —
+`asOf` is the actual cutoff. Nothing rankable answers 429 with
+`code: "rankings_warming"` and `Retry-After` while lagging symbols can still be
+acquired, otherwise 503 (including when the `time_series` budget is configured
+to zero).
 
 ## AI transcript retention
 
