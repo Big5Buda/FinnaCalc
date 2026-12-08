@@ -25,6 +25,18 @@ export function equityCalendarCovers(day: string): boolean {
     return /^\d{4}-\d{2}-\d{2}$/.test(day) && day >= "2026-01-01" && day <= "2028-12-31"
 }
 
+/** The UTC instant of a wall-clock minute in New York, or null if that minute does not exist. */
+export function easternInstant(day: string, minute: number): number | null {
+    const base = Date.parse(day + "T00:00:00Z") + minute * 60_000
+    if (!Number.isFinite(base)) return null
+    for (const hours of [4, 5]) {
+        const time = base + hours * 3_600_000
+        const local = equityClock(time)
+        if (local.day === day && local.minute === minute) return time
+    }
+    return null
+}
+
 export function equityCloseMinute(day: string): number | null {
     const weekday = new Date(day + "T12:00:00Z").getUTCDay()
     if (!Number.isFinite(weekday) || weekday === 0 || weekday === 6 || holidays.has(day)) return null
