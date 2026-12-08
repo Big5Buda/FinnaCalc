@@ -52,15 +52,23 @@ happens.
 ## Market rankings (Finazon, fixed six)
 
 `GET /api/market-rankings?scope=finazon-basic` serves the top three most
-active, gainers and losers among a **fixed** set of six liquid U.S. stocks —
+active, movers, gainers and losers among a **fixed** set of six liquid U.S. stocks —
 AAPL, AMZN, GOOGL, JPM, MSFT, NVDA — from the existing paid Finazon feed. It is
 not a full-market leaderboard; every response says so in `scope`:
 
 ```
 { "sessionDate": "2026-12-07", "asOf": "2026-12-07T16:00:00.000Z", "delayMinutes": 0,
-  "session": "intraday", "mostActive": [...], "gainers": [...], "losers": [...],
+  "session": "intraday", "mostActive": [...], "movers": [...], "gainers": [...], "losers": [...],
   "scope": { "provider": "finazon-basic", "symbols": ["AAPL", ...], "volumeBasis": "regular-session-feed" } }
 ```
+
+Every row is `{ symbol, name, volume, changePct, price }`. `price` is the close
+at `asOf` — the same close `changePct` is computed from, never a separate spot
+quote. `mostActive` ranks by volume; `movers` by absolute nonzero change, either
+sign; `gainers` holds only positive and `losers` only negative changes; ties go
+to the ASCII-first ticker and any list may be empty. `movers` and `price` were
+added after the first release, so clients decode both as optional and this
+backend deploys before any client that reads them.
 
 Without `scope=finazon-basic` the route answers 503 and acquires nothing: older
 iOS builds label this route's volume as extended-hours trading-day volume.
@@ -71,7 +79,7 @@ refreshed for missing or lagging symbols as `supporting` demand on the shared
 `time_series` quota (at most `FINAZON_RPM_TIME_SERIES` − 2 calls per request).
 All six are compared at one shared cutoff on one session: price is the close of
 the bar ending at `asOf`, change is against the prior session's closing bar from
-the same series, and volume sums the provider-reported share volume of the
+the same series (both closes finite and positive), and volume sums the provider-reported share volume of the
 split-adjusted regular-session bars from 09:30 through `asOf`
 (`X-Finna-Volume-Scope: regular-session-feed` — Finazon's venues, not
 consolidated volume; a later split rescales it like the prices). Every bar must
