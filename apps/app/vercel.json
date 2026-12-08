@@ -1,5 +1,6 @@
 {
   "crons": [
-    { "path": "/api/cron/prune-connections", "schedule": "0 4 * * *" }
+    { "path": "/api/cron/prune-connections", "schedule": "0 4 * * *" },
+    { "path": "/api/cron/market-rankings-bootstrap", "schedule": "0 2 * * *" }
   ]
 }

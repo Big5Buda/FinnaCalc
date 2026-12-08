@@ -9,6 +9,7 @@ const intervals: Record<BarTimeframe, string> = {
     "1Min": "1m", "5Min": "5m", "15Min": "15m", "30Min": "30m", "1Hour": "1h", "1Day": "1d", "1Week": "1w", "1Month": "1mo",
 }
 const day = 86400_000
+const catalogPageSize = 1000
 type Row = Record<string, unknown>
 
 // Finazon confirms the dot spelling for this class share. Keep every
@@ -265,8 +266,34 @@ export class FinazonMarket implements EquityMarketData {
     }
 
     async catalogPage(page: number): Promise<MarketListing[]> {
+        return (await this.catalogPageCounted(page)).listings
+    }
+
+    /** One catalog page plus the provider's raw row count: a short raw page is the end of the catalog. */
+    async catalogPageCounted(page: number): Promise<{ listings: MarketListing[]; rawCount: number; pageSize: number }> {
         if (!Number.isSafeInteger(page) || page < 0 || page > 63) throw new MarketUnavailable("unsupported")
-        return finazonListings(await this.get("tickers", { page: String(page), page_size: "1000" }, 86400))
+        const value = await this.get("tickers", { page: String(page), page_size: String(catalogPageSize) }, 86400)
+        const data = object(value).data
+        if (!Array.isArray(data) || data.length > catalogPageSize) throw new MarketUnavailable("upstream")
+        return { listings: finazonListings(value), rawCount: data.length, pageSize: catalogPageSize }
+    }
+
+    /**
+     * One date-pinned split-adjusted daily request spanning the prior session
+     * through the target session. The window holds one row per calendar day,
+     * enough for the non-session rows (Finazon also returns Saturdays) that
+     * may sit between them. Supporting demand on the shared time_series quota.
+     */
+    async dailyPair(raw: string, prior: string, target: string): Promise<Acquired> {
+        const ticker = equitySymbol(raw)
+        const from = Date.parse(prior + "T00:00:00Z"), to = Date.parse(target + "T00:00:00Z")
+        if (!ticker || !Number.isFinite(from) || !Number.isFinite(to) || to <= from || to - from > 14 * day)
+            throw new MarketUnavailable("unsupported")
+        return this.acquire("time_series", {
+            ticker: finazonTicker(ticker), interval: "1d", order: "asc", prepost: "false", adjust: "splits",
+            start_at: String(from / 1000), end_at: String((to + day) / 1000 - 1),
+            page: "0", page_size: String((to - from) / day + 1),
+        }, 86400, "supporting")
     }
 
     private historyParams(ticker: string, timeframe: BarTimeframe, from: number, rows: number,

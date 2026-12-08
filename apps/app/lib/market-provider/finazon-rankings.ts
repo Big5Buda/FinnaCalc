@@ -37,9 +37,10 @@ import type { FinazonMarket, HistoryReading } from "./finazon"
  */
 
 export const RANKED_SYMBOLS = ["AAPL", "AMZN", "GOOGL", "JPM", "MSFT", "NVDA"] as const
-export type RankingScope = { provider: "finazon-basic"; symbols: string[]; volumeBasis: "regular-session-feed" }
+/** `consolidated-daily` is the overnight daily scope (overnight-rankings.ts); this module emits `regular-session-feed`. */
+export type RankingScope = { provider: "finazon-basic"; symbols: string[]; volumeBasis: "regular-session-feed" | "consolidated-daily" }
 export const rankingScope = (): RankingScope =>
-    ({ provider: "finazon-basic", symbols: [...RANKED_SYMBOLS], volumeBasis: "regular-session-feed" })
+    ({ provider: "finazon-basic", symbols: [...RANKED_SYMBOLS], volumeBasis: "regular-session-feed" as const })
 
 /**
  * `price` is the close at the shared cutoff `asOf`, the same value `changePct`
