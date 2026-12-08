@@ -61,11 +61,21 @@ export async function loadEntitlement(appUserId: string): Promise<EntitlementRow
     return (data as EntitlementRow | null) ?? null
 }
 
-export async function upsertEntitlement(row: EntitlementRow): Promise<void> {
-    const { error } = await adminClient()
-        .from(TABLE)
-        .upsert({ ...row, updated_at: new Date().toISOString() }, { onConflict: "user_id" })
+export type RecordResult = "recorded" | "stale" | "terminal_kept" | "kept_live_subscription"
+
+/**
+ * Records one Stripe observation atomically and in order (see
+ * record_stripe_entitlement in supabase/billing_customers.sql). `observedAt`
+ * is when the Stripe read that produced `row` STARTED, so a slower, older
+ * read can never overwrite a newer one, and a canceled subscription can never
+ * be revived by a stale "active" snapshot.
+ */
+export async function recordEntitlement(row: EntitlementRow, observedAt: Date): Promise<RecordResult> {
+    const { data, error } = await adminClient().rpc("record_stripe_entitlement", {
+        p_row: row, p_observed_at: observedAt.toISOString(),
+    })
     if (error) throw dbError(error)
+    return data as RecordResult
 }
 
 /**
@@ -85,4 +95,28 @@ export async function findUserIdByCustomer(stripeCustomerId: string): Promise<st
 /** The single place deciding which Stripe statuses count as "has the tier". */
 export function entitlementIsActive(row: EntitlementRow | null): boolean {
     return row != null && ["active", "trialing"].includes(row.status)
+}
+
+/**
+ * Whether a stored Stripe row grants access right now: an access status AND a
+ * period that has not ended. The paid-feature gate has always required both;
+ * every reader that answers "does this account have the plan" uses this so a
+ * missed `customer.subscription.deleted` cannot extend a plan past its period.
+ */
+export function entitlementGrantsAccess(row: EntitlementRow | null, now = Date.now()): boolean {
+    if (!entitlementIsActive(row)) return false
+    const end = Date.parse(row?.current_period_end ?? "")
+    return Number.isFinite(end) && end > now
+}
+
+/**
+ * Statuses of a Stripe subscription that still exists and can bill or be
+ * recovered. A second Checkout for a customer holding one of these would
+ * create an overlapping subscription, so checkout refuses and points to the
+ * portal instead. Only `canceled` and `incomplete_expired` are terminal.
+ */
+export const LIVE_STRIPE_STATUSES: readonly string[] = ["active", "trialing", "past_due", "unpaid", "incomplete", "paused"]
+
+export function stripeStatusIsLive(status: string | null | undefined): boolean {
+    return status != null && LIVE_STRIPE_STATUSES.includes(status)
 }
