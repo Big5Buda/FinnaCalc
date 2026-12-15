@@ -1,7 +1,5 @@
 import { NextRequest, NextResponse } from "next/server"
 import { activeSnapTradeClientId, getSnapTrade, isSnapTradeConfigured, snapTradeErrorMessage } from "@/lib/snaptrade"
-import { loadSession } from "@/lib/snaptrade-session"
-import { verifiedAppUserId } from "@/lib/supabase-auth"
 
 // Every brokerage SnapTrade supports, so the app's own picker can search the
 // whole list instead of a hardcoded handful. No user credentials are needed:
@@ -40,14 +38,14 @@ type CatalogRow = {
 const caches = new Map<string, { at: number; rows: CatalogRow[] }>()
 const TTL_MS = 86_400_000
 
-export async function GET(req: NextRequest) {
+export async function GET(_req: NextRequest) {
     if (!isSnapTradeConfigured) {
         return NextResponse.json({ configured: false, brokerages: [] })
     }
     try {
-        const userId = await verifiedAppUserId(req)
-        const session = userId ? await loadSession(userId) : null
-        const owner = session ?? { clientId: activeSnapTradeClientId() }
+        // Every session in use belongs to the active key, so the catalog is
+        // that key's; caches stay partitioned by key for reversals.
+        const owner = { clientId: activeSnapTradeClientId() }
         const cache = caches.get(owner.clientId)
         if (cache && Date.now() - cache.at < TTL_MS) {
             return NextResponse.json({ configured: true, brokerages: cache.rows })

@@ -53,21 +53,55 @@ function dbError(error: { code?: string; message?: string }): Error {
     return new Error(error.message || "Brokerage session store error.")
 }
 
-/** The stored SnapTrade credentials for an app user, or null if never linked. */
+type Row = { st_user_id?: string | null; st_user_secret?: string | null; client_id?: string | null }
+
+function sessionFrom(data: Row): SnapTradeSession {
+    if (!data.st_user_id || !data.st_user_secret || !data.client_id) {
+        throw new Error("Brokerage credentials are incomplete. Your connection has been preserved; please contact support.")
+    }
+    return { userId: data.st_user_id, userSecret: data.st_user_secret, clientId: data.client_id }
+}
+
+/**
+ * The app user's session under the ACTIVE SnapTrade key, or null if they have
+ * none there yet.
+ *
+ * A user may also hold sessions recorded under another (inactive) key. Those
+ * rows are preserved untouched for a possible reversal, but never read here:
+ * an inactive key's credentials, connections and data are not served, and
+ * nothing falls back to them. If the active key's own credentials are
+ * incomplete this throws rather than selecting another key.
+ */
 export async function loadSession(appUserId: string): Promise<SnapTradeSession | null> {
+    const clientId = activeSnapTradeClientId()
     const { data, error } = await adminClient()
         .from(TABLE)
         .select("st_user_id, st_user_secret, client_id")
         .eq("user_id", appUserId)
+        .eq("client_id", clientId)
         .maybeSingle()
     if (error) throw dbError(error)
     if (!data) return null
-    if (!data.st_user_id || !data.st_user_secret) throw new Error("Brokerage credentials are incomplete. Your connection has been preserved; please contact support.")
-    snapTradeCredentials(data.client_id)
-    return { userId: data.st_user_id, userSecret: data.st_user_secret, clientId: data.client_id }
+    const session = sessionFrom(data)
+    if (session.clientId !== clientId) throw new Error("Brokerage session store returned another key's session.")
+    return session
 }
 
-/** Delete only the exact owner/user whose vendor deletion was accepted. */
+/**
+ * Every stored session for the app user, under every key. Only account
+ * deletion uses this: it must revoke all of them, each with its own key.
+ * Callers must not use these sessions for reads.
+ */
+export async function loadAllSessions(appUserId: string): Promise<SnapTradeSession[]> {
+    const { data, error } = await adminClient()
+        .from(TABLE)
+        .select("st_user_id, st_user_secret, client_id")
+        .eq("user_id", appUserId)
+    if (error) throw dbError(error)
+    return (data ?? []).map(sessionFrom)
+}
+
+/** Delete only the exact (user, key, SnapTrade user) whose vendor deletion was accepted. */
 export async function deleteSession(appUserId: string, session: Pick<SnapTradeSession, "clientId" | "userId">): Promise<void> {
     activitiesMemory.invalidate(appUserId)
     snapTradeCredentials(session.clientId)
@@ -86,17 +120,23 @@ export async function snapTradeWebhookOwner(userId: string): Promise<string | nu
 }
 
 /**
- * Loads the user's session, registering a brand-new SnapTrade user (the
- * connect flow) when none exists yet.
+ * Loads the user's active-key session, registering a brand-new SnapTrade user
+ * under the active key (the connect flow) when none exists there yet. A
+ * session the user holds under another key is left exactly as it is.
  *
  * Concurrent first-connects (double-tap, or web + iOS at once) are handled
- * without orphaning a SnapTrade user: the insert uses `ignoreDuplicates` so
- * only the first writer's row survives (user_id is the primary key); a
- * losing request detects it lost the race and deletes the SnapTrade user it
- * just registered, so nothing is left live with no DB reference (SnapTrade
- * bills per connected user — an orphan would keep costing money and, if a
- * portal tab for it is still open, could attach a real brokerage connection
- * nothing can ever find again).
+ * without orphaning a SnapTrade user: a plain insert lets the primary key
+ * (user_id, client_id) admit only the first writer; a losing request sees the
+ * unique violation, reloads the winner and deletes the SnapTrade user it just
+ * registered, so nothing is left live with no DB reference (SnapTrade bills per
+ * connected user — an orphan would keep costing money and, if a portal tab for
+ * it is still open, could attach a real brokerage connection nothing can ever
+ * find again).
+ *
+ * The plain insert (no ON CONFLICT target) also works against the
+ * pre-isolation primary key (user_id): there a user holding another key's row
+ * gets a unique violation, no active session exists afterwards, and the
+ * request fails closed after removing its unreferenced registration.
  */
 export async function resolveOrCreateSession(appUserId: string): Promise<SnapTradeSession> {
     const existing = await loadSession(appUserId)
@@ -110,26 +150,34 @@ export async function resolveOrCreateSession(appUserId: string): Promise<SnapTra
         userSecret: reg.data.userSecret as string,
         clientId,
     }
-
-    const client = adminClient()
-    const { error } = await client
-        .from(TABLE)
-        .upsert(
-            { user_id: appUserId, st_user_id: session.userId, st_user_secret: session.userSecret, client_id: session.clientId },
-            { onConflict: "user_id", ignoreDuplicates: true }
-        )
-    if (error) throw dbError(error)
-
-    const winner = await loadSession(appUserId)
-    if (!winner) throw new Error("Failed to create a brokerage session.")
-    if (winner.userId !== session.userId || winner.clientId !== session.clientId) {
-        // Lost the race — a concurrent request's row won. Delete the
-        // now-unreferenced SnapTrade user we just registered.
+    const discard = async () => {
         try {
             await st.authentication.deleteSnapTradeUser({ userId: session.userId })
         } catch {
             console.error("[snaptrade-session] failed to clean up unreferenced SnapTrade registration.")
         }
     }
-    return winner
+    if (!session.userId || !session.userSecret) {
+        if (session.userId) await discard()
+        throw new Error("Failed to create a brokerage session.")
+    }
+
+    const { error } = await adminClient()
+        .from(TABLE)
+        .insert({ user_id: appUserId, st_user_id: session.userId, st_user_secret: session.userSecret, client_id: clientId })
+    // Any other failure is ambiguous (the row may have been written), so the
+    // registration is only discarded once a reload proves it is unreferenced.
+    let winner: SnapTradeSession | null
+    try {
+        winner = await loadSession(appUserId)
+    } catch (reloadError) {
+        if (error?.code === "23505") await discard()
+        throw error ? dbError(error) : reloadError
+    }
+    if (winner?.userId === session.userId && winner.clientId === clientId) return winner
+    // Lost the race, or the schema refused a second key's session. Delete the
+    // now-unreferenced SnapTrade user just registered.
+    await discard()
+    if (winner) return winner
+    throw error ? dbError(error) : new Error("Failed to create a brokerage session.")
 }

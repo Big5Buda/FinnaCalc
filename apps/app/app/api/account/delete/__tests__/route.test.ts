@@ -13,9 +13,19 @@ vi.mock("@supabase/supabase-js", () => ({ createClient: () => ({
 }) }))
 vi.mock("@/lib/snaptrade", () => ({
     get isSnapTradeConfigured() { return mocks.snaptradeConfigured },
-    getSnapTrade: () => ({ authentication: { deleteSnapTradeUser: mocks.deleteSnapTradeUser } }),
+    getSnapTrade: (owner: { clientId: string }) => {
+        if (owner.clientId === "unavailable-key") throw new Error("This brokerage connection's key is unavailable.")
+        return { authentication: { deleteSnapTradeUser: (args: { userId: string }) => mocks.deleteSnapTradeUser(args, owner.clientId) } }
+    },
 }))
-vi.mock("@/lib/snaptrade-session", () => ({ loadSession: mocks.loadSession, deleteSession: mocks.deleteSession }))
+// loadSession mocks the single-session cases; loadAllSessions is what the route reads.
+vi.mock("@/lib/snaptrade-session", () => ({
+    loadAllSessions: async (user: string) => {
+        const value = await mocks.loadSession(user)
+        return Array.isArray(value) ? value : value ? [value] : []
+    },
+    deleteSession: mocks.deleteSession,
+}))
 vi.mock("@/lib/plaid-items", () => ({ deleteAllItems: mocks.items, loadItems: mocks.loadItems }))
 vi.mock("@/lib/plaid", () => ({ getPlaidClient: () => ({ itemRemove: mocks.itemRemove }), isPlaidConfigured: mocks.plaidConfigured }))
 vi.mock("@/lib/ai-transcript", () => ({ deleteAllTranscripts: mocks.transcripts }))
@@ -132,7 +142,7 @@ describe("account deletion", () => {
     it("requires accepted brokerage deletion before deleting the account", async () => {
         mocks.loadSession.mockResolvedValue({ userId: "linked-brokerage", userSecret: "private-user-secret", clientId: "legacy-test" })
         expect((await POST(request())).status).toBe(200)
-        expect(mocks.deleteSnapTradeUser).toHaveBeenCalledWith({ userId: "linked-brokerage" })
+        expect(mocks.deleteSnapTradeUser).toHaveBeenCalledWith({ userId: "linked-brokerage" }, "legacy-test")
         expect(mocks.deleteSession).toHaveBeenCalledWith("account-being-deleted", expect.objectContaining({ userId: expect.any(String), clientId: "legacy-test" }))
         expect(mocks.deleteSnapTradeUser.mock.invocationCallOrder[0]).toBeLessThan(mocks.deleteSession.mock.invocationCallOrder[0])
         expect(mocks.deleteSession.mock.invocationCallOrder[0]).toBeLessThan(mocks.deleteUser.mock.invocationCallOrder[0])
@@ -172,6 +182,42 @@ describe("account deletion", () => {
         expect(mocks.deleteUser).not.toHaveBeenCalled()
         mocks.deleteSnapTradeUser.mockRejectedValue(vendorError(404))
         expect((await POST(request())).status).toBe(200)
+    })
+    it("revokes every stored session, each with its own key, including inactive-key sessions", async () => {
+        mocks.loadSession.mockResolvedValue([
+            { userId: "test-brokerage", userSecret: "private-test", clientId: "test-key" },
+            { userId: "production-brokerage", userSecret: "private-production", clientId: "production-key" },
+        ])
+        expect((await POST(request())).status).toBe(200)
+        expect(mocks.deleteSnapTradeUser.mock.calls).toEqual([[{ userId: "test-brokerage" }, "test-key"], [{ userId: "production-brokerage" }, "production-key"]])
+        expect(mocks.deleteSession.mock.calls.map(([user, session]) => [user, session.clientId, session.userId])).toEqual([
+            ["account-being-deleted", "test-key", "test-brokerage"], ["account-being-deleted", "production-key", "production-brokerage"],
+        ])
+        expect(mocks.deleteSession.mock.invocationCallOrder[1]).toBeLessThan(mocks.deleteUser.mock.invocationCallOrder[0])
+    })
+    it("revokes nothing and retains the account when any session's key is unavailable", async () => {
+        mocks.loadSession.mockResolvedValue([
+            { userId: "test-brokerage", userSecret: "private-test", clientId: "test-key" },
+            { userId: "orphaned-brokerage", userSecret: "private-other", clientId: "unavailable-key" },
+        ])
+        expect((await POST(request())).status).toBe(502)
+        expect(mocks.deleteSnapTradeUser).not.toHaveBeenCalled()
+        expect(mocks.deleteSession).not.toHaveBeenCalled()
+        expect(mocks.deleteUser).not.toHaveBeenCalled()
+    })
+    it("retains the account when a later session's vendor deletion fails", async () => {
+        mocks.loadSession.mockResolvedValue([
+            { userId: "test-brokerage", userSecret: "private-test", clientId: "test-key" },
+            { userId: "production-brokerage", userSecret: "private-production", clientId: "production-key" },
+        ])
+        mocks.deleteSnapTradeUser.mockImplementation(async (_args: unknown, clientId: string) => {
+            if (clientId === "production-key") throw vendorError(500)
+            return { data: { status: "deleted" } }
+        })
+        expect((await POST(request())).status).toBe(502)
+        expect(mocks.deleteSession).toHaveBeenCalledOnce()
+        expect(mocks.deleteSession.mock.calls[0][1]).toMatchObject({ clientId: "test-key" })
+        expect(mocks.deleteUser).not.toHaveBeenCalled()
     })
     it("allows an account with no brokerage to delete without SnapTrade configuration", async () => {
         mocks.snaptradeConfigured = false

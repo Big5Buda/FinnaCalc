@@ -7,9 +7,15 @@ import { Snaptrade, SnaptradeAuth } from "snaptrade-typescript-sdk"
  * Original key retained in place for existing users:
  *   SNAPTRADE_CLIENT_ID
  *   SNAPTRADE_CONSUMER_KEY
- * New production key: SNAPTRADE_NEXT_CLIENT_ID / SNAPTRADE_NEXT_CONSUMER_KEY,
- * used for new users only by SNAPTRADE_USE_PRODUCTION_KEY=true (Production only).
- * Every existing session selects its recorded client ID, never the active key.
+ * Production key: SNAPTRADE_NEXT_CLIENT_ID / SNAPTRADE_NEXT_CONSUMER_KEY.
+ * SNAPTRADE_USE_PRODUCTION_KEY=true (exactly) makes the production pair the
+ * ACTIVE key; anything else makes the original (Test) pair active.
+ *
+ * Every user, new or existing, uses a session under the active key. A user's
+ * session under the other key is kept untouched (lib/snaptrade-session.ts) so
+ * switching back restores it, but it is never read or used for requests while
+ * its key is inactive. Each session is always called with its own recorded
+ * client ID's credentials (snapTradeCredentials), never another key's.
  *
  * Per-user credentials: SnapTrade returns a { userId, userSecret } pair on
  * registration, stored server-side keyed to the Supabase user
@@ -43,7 +49,8 @@ type Credentials = { clientId: string; consumerKey: string }
 type CommercialClient = Snaptrade<ReturnType<typeof SnaptradeAuth.commercialApiKey>>
 const clients = new Map<string, CommercialClient>()
 
-/** Existing ownership survives flag rollback; the flag selects NEW users only. */
+/** Credentials for a session's own recorded client ID, never another key's.
+ * Which key is active is decided by activeSnapTradeClientId(), not here. */
 export function snapTradeCredentials(ownerClientId: string): Credentials {
     if (!ownerClientId) throw new Error("Brokerage key ownership is missing. Please contact support.")
     if (ownerClientId === originalClientId && ownerClientId === productionClientId && originalConsumerKey && productionConsumerKey && originalConsumerKey !== productionConsumerKey) {
@@ -71,6 +78,8 @@ export function isTradingKeyApproved(ownerClientId: string): boolean {
     return namespaces.some(v => v === "original" ? ownerClientId === originalClientId : ownerClientId === productionClientId)
 }
 
+/** The key every user's session is read, created and revoked under. Throws
+ * (fails closed) when the active pair is incomplete; never falls back. */
 export function activeSnapTradeClientId(): string {
     if (!clientId || !consumerKey) throw new Error("SnapTrade is not configured.")
     snapTradeCredentials(clientId)
