@@ -26,6 +26,8 @@ import { OK, reportOf, secJson, secText, type SourceReport } from "@/lib/sec"
  * table" are different sentences and only one of them is true at a time.
  */
 
+import { filingTickers, tickerForFilingPosition } from "@/lib/investing/filing-tickers"
+
 export const revalidate = 21600
 
 /**
@@ -108,23 +110,27 @@ export async function GET(req: NextRequest) {
     const blocks = xml.match(/<(?:[\w-]+:)?infoTable>[\s\S]*?<\/(?:[\w-]+:)?infoTable>/g) ?? []
 
     // Same company, several manager rows: one position to the user.
-    const byCusip = new Map<string, { name: string; cusip: string; value: number; shares: number }>()
+    const byCusip = new Map<string, { name: string; cusip: string; value: number; shares: number; titleOfClass: string | null; ordinaryShares: boolean }>()
     for (const b of blocks) {
         const cusip = tagText(b, "cusip")
         const name = tagText(b, "nameOfIssuer")
         const value = tagNumber(b, "value") ?? 0
         const shares = tagNumber(b, "sshPrnamt") ?? 0
         if (!cusip || !name) continue
+        const titleOfClass = tagText(b, "titleOfClass")
+        const ordinaryShares = !tagText(b, "putCall") && tagText(b, "sshPrnamtType") === "SH"
         const hit = byCusip.get(cusip)
         if (hit) {
             hit.value += value
             hit.shares += shares
+            hit.ordinaryShares &&= ordinaryShares && titleOfClass === hit.titleOfClass
         } else {
-            byCusip.set(cusip, { name, cusip, value, shares })
+            byCusip.set(cusip, { name, cusip, value, shares, titleOfClass, ordinaryShares })
         }
     }
 
     const holdings = [...byCusip.values()].sort((a, b) => b.value - a.value)
+    const tickers = await filingTickers(holdings)
     const total = holdings.reduce((sum, h) => sum + h.value, 0)
 
     return NextResponse.json({
@@ -134,8 +140,9 @@ export async function GET(req: NextRequest) {
         reportDate: recent.reportDate?.[i] ?? null,
         filedAt: recent.filingDate?.[i] ?? null,
         total,
-        holdings: holdings.map((h) => ({
+        holdings: holdings.map(({ ordinaryShares, ...h }) => ({
             ...h,
+            symbol: tickerForFilingPosition({ ...h, ordinaryShares }, tickers),
             weight: total > 0 ? h.value / total : 0,
         })),
         sourceUrl: `${base}/${table}`,
