@@ -32,11 +32,11 @@ it("admits a third login when a bank add-on has paid for it", async () => {
     mocks.load.mockResolvedValue([{ itemId: "first" }, { itemId: "second" }])
     mocks.allowance.mockResolvedValue(3)
     await linkBankForUser("user", "public-token", "Bank")
-    expect(mocks.save).toHaveBeenCalledWith("user", { itemId: "new-bank", accessToken: "new-token", institution: "Bank" }, 3)
+    expect(mocks.save).toHaveBeenCalledWith("user", { itemId: "new-bank", accessToken: "new-token", institution: "Bank" }, 3, "transactions")
 })
 it("admits the second login using the atomic database guard", async () => {
     await expect(linkBankForUser("user", "public-token", "Bank")).resolves.toBe("new-bank")
-    expect(mocks.save).toHaveBeenCalledWith("user", { itemId: "new-bank", accessToken: "new-token", institution: "Bank" }, 2)
+    expect(mocks.save).toHaveBeenCalledWith("user", { itemId: "new-bank", accessToken: "new-token", institution: "Bank" }, 2, "transactions")
     expect(mocks.remove).not.toHaveBeenCalled()
 })
 it("revokes a newly exchanged Item when concurrent linking reaches the database cap", async () => {

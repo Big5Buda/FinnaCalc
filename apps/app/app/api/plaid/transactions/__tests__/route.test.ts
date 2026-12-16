@@ -3,7 +3,8 @@ import type { NextRequest } from "next/server"
 import type { TransactionsGetRequest } from "plaid"
 
 const mocks = vi.hoisted(() => ({ user: vi.fn(), gate: vi.fn(), load: vi.fn(), link: vi.fn(), transactionsGet: vi.fn() }))
-vi.mock("@/lib/plaid", () => ({
+vi.mock("@/lib/plaid", async original => ({
+    ...await original<typeof import("@/lib/plaid")>(),
     isPlaidConfigured: () => true,
     getPlaidClient: () => ({ transactionsGet: mocks.transactionsGet }),
 }))
@@ -164,4 +165,16 @@ it("withholds incomplete histories and preserves same-name cached groups if a la
     const failed = await POST(request())
     expect(failed.status).toBe(502)
     expect(await failed.json()).toMatchObject({ transactions: [], accounts: [], staleInstitutions: ["First Bank"] })
+})
+it("adds the Plaid environment and the institution's balance timestamp without changing existing fields", async () => {
+    mocks.transactionsGet.mockImplementation(async (input: TransactionsGetRequest) => {
+        const result = await page(input, 1)
+        result.data.accounts[0].balances = { ...result.data.accounts[0].balances, last_updated_datetime: "2026-12-15T09:00:00Z" } as never
+        return result
+    })
+    const body = await (await POST(request())).json()
+    expect(body.environment).toBe("sandbox")
+    expect(body.accounts[0]).toMatchObject({ current: 123, available: 121, currency: "CAD", balanceLastUpdatedAt: "2026-12-15T09:00:00Z" })
+    mocks.transactionsGet.mockImplementation(async (input: TransactionsGetRequest) => page(input, 1))
+    expect((await (await POST(request())).json()).accounts[0].balanceLastUpdatedAt).toBeNull()
 })

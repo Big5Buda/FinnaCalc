@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server"
-import { getPlaidClient, isPlaidConfigured } from "@/lib/plaid"
-import { deleteItem, loadItems } from "@/lib/plaid-items"
+import { isPlaidConfigured } from "@/lib/plaid"
+import { PlaidStoreUnavailableError } from "@/lib/plaid-items"
+import { disconnectItems } from "@/lib/plaid-disconnect"
 import { verifiedAppUserId } from "@/lib/supabase-auth"
 
 /**
@@ -22,15 +23,11 @@ import { verifiedAppUserId } from "@/lib/supabase-auth"
  * caller asked for the Item to stop existing and it does not exist. Users
  * explicitly request disconnection; a plan change does not invoke this route.
  *
- * Body: {} removes every item for the user, {"itemId": "..."} removes one.
+ * Body: {} removes every Transactions Item this deployment's environment
+ * holds for the user, {"itemId": "..."} removes one. Investments Items have
+ * their own route (/api/plaid/investments/disconnect).
  */
 export const dynamic = "force-dynamic"
-
-/** Plaid errors that mean "already gone", which is the state we wanted. */
-function alreadyGone(err: any): boolean {
-    const code = err?.response?.data?.error_code
-    return code === "ITEM_NOT_FOUND" || code === "INVALID_ACCESS_TOKEN"
-}
 
 export async function POST(req: NextRequest) {
     if (!isPlaidConfigured()) {
@@ -51,36 +48,15 @@ export async function POST(req: NextRequest) {
     }
 
     try {
-        const plaid = getPlaidClient()
-        const items = await loadItems(appUserId)
-        const targets = itemId ? items.filter((i) => i.itemId === itemId) : items
+        const { removed, failures, remaining, targeted } = await disconnectItems(appUserId, "transactions", itemId)
 
         // Nothing linked is a success: the caller wanted no live items and
         // there are none. A repeated confirmed action is harmless.
-        if (targets.length === 0) {
-            return NextResponse.json({ removed: 0, remaining: items.length })
-        }
+        if (targeted === 0) return NextResponse.json({ removed: 0, remaining })
 
-        let removed = 0
-        const failures: string[] = []
-        for (const item of targets) {
-            try {
-                await plaid.itemRemove({ access_token: item.accessToken })
-            } catch (err: any) {
-                if (!alreadyGone(err)) {
-                    // Keep the row. Its token is the only way to stop the
-                    // billing, so losing it would strand a live Item.
-                    failures.push(item.institution || item.itemId)
-                    continue
-                }
-            }
-            await deleteItem(appUserId, item.itemId)
-            removed += 1
-        }
-
-        // Delete only items whose vendor revocation completed above. A new
-        // bank linked concurrently was not in this removal snapshot; deleting
-        // every row here would lose its live credential without revoking it.
+        // Delete only items whose vendor revocation completed. A new bank
+        // linked concurrently was not in this removal snapshot; deleting
+        // every row would lose its live credential without revoking it.
 
         if (failures.length > 0) {
             return NextResponse.json(
@@ -93,6 +69,9 @@ export async function POST(req: NextRequest) {
         }
         return NextResponse.json({ removed })
     } catch (err: any) {
+        if (err instanceof PlaidStoreUnavailableError) {
+            return NextResponse.json({ error: err.message, code: "plaid_unavailable" }, { status: 503 })
+        }
         return NextResponse.json(
             { error: err?.message || "Couldn't disconnect the bank." },
             { status: 500 }

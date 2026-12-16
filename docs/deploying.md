@@ -303,16 +303,141 @@ not read or forward the OAuth state.
    [First Platypus Bank OAuth App2App fixture](https://plaid.com/docs/link/oauth/#app-to-app-authentication)
    on a signed iPhone before approving a real institution test.
 4. Use the matching Plaid Production credentials through the backend's secret
-   store when the owner approves real traffic. Set `PLAID_ENV=production` only
-   for that approved deployment with a separate Item store/account scope and an
-   isolated app cache, or after a reviewed environment-aware transition. Sandbox
-   access tokens do not work in Production. The current Plaid Item and native
-   cached balance/transaction stores are scoped by signed-in account without a
-   Plaid environment key. Keep the Sandbox fixture deployment, store and app
-   test identity intact. Switching the shared backend in place can break Sandbox
-   refresh, consume real connection slots with Sandbox Items, and leave mock
-   balances in the app cache. Do not delete or migrate Items or reset manual
-   budgets to enable OAuth. See [Plaid's environment glossary](https://plaid.com/docs/quickstart/glossary/).
+   store when the owner approves real traffic, and only after the
+   [Plaid production readiness](#plaid-production-readiness) migration and
+   checks below. Items are now stored with their Plaid environment, so a
+   Production deployment never reads, counts or revokes Sandbox Items with the
+   wrong secret. Native and web caches must still key balance and transaction
+   snapshots by the `environment` field the bank routes now return; keep the
+   Sandbox fixture deployment and app test identity intact. Do not delete or
+   migrate Items or reset manual budgets to enable OAuth. See
+   [Plaid's environment glossary](https://plaid.com/docs/quickstart/glossary/).
+
+## Plaid production readiness
+
+Adds environment-scoped Item storage, explicit real-time Balance, and
+read-only Investments. API contract for clients:
+[plaid-production-api.md](plaid-production-api.md). Nothing in this section
+is done by a Vercel deploy; every step is an operator action.
+
+### What changes
+
+- `plaid_items` gains `plaid_env` (`sandbox` | `production`), `product`
+  (`transactions` | `investments`) and `balance_refreshed_at`. Every read,
+  count, list and disconnect is scoped to the deployment's `PLAID_ENV` and to
+  one product. Budget (Transactions) and brokerage (Investments) Items have
+  separate allowances (bank logins as before; two Investments Items, Pro
+  preview five), lists and disconnect routes.
+- `PLAID_ENV` fails closed: unset still means Sandbox, but any value other
+  than `sandbox` or `production` (case and whitespace ignored), including the
+  retired `development`, leaves every Plaid route at 503 `plaid_unavailable`.
+  Setting both `PLAID_SECRET` and a different `PLAID_SECRET_<ENV>` for the
+  active environment also fails closed.
+- Account deletion revokes every Item in every environment, each with its own
+  environment's secret, deleting each row only after its own removal. If any
+  Item's environment cannot be called (unknown legacy row, or the other
+  environment's secret is absent) nothing is revoked and the account is kept.
+  `plaid_items.user_id` becomes `ON DELETE RESTRICT`, so an Item linked while
+  an account is being deleted makes the auth delete fail instead of cascading
+  a live credential away.
+- Annual inactivity cleanup covers both products but only Items in
+  environments this deployment holds a secret for; others are left to the
+  deployment that owns them rather than failing the user's cleanup.
+- `POST /api/plaid/holdings` (legacy one-shot import) now removes the Item
+  it creates after reading. Before, every import left a billable Item that
+  nothing stored and nothing could remove.
+- New surfaces are opt-in and default off: `PLAID_REALTIME_BALANCE_ENABLED`
+  and `PLAID_INVESTMENTS_ENABLED` must be exactly `true`. Off, their routes
+  answer 404 `plaid_feature_disabled` and make no Plaid call. Investments
+  disconnect stays available regardless, so a live Item can always be stopped.
+
+### Environment variables (`apps/app` project)
+
+| Variable | Required | Notes |
+| --- | --- | --- |
+| `PLAID_CLIENT_ID` | yes | Same id in every Plaid environment. |
+| `PLAID_ENV` | no | `sandbox` (default) or `production`. Anything else disables Plaid. |
+| `PLAID_SECRET` | yes | Secret for `PLAID_ENV`. |
+| `PLAID_SECRET_SANDBOX` / `PLAID_SECRET_PRODUCTION` | no | The other environment's secret, used only to revoke its Items at account deletion and inactivity cleanup. Without it, account deletion of a user holding such Items answers 503 and keeps the account. |
+| `PLAID_REALTIME_BALANCE_ENABLED` | no | `true` enables `POST /api/plaid/balance` (billable per Item per read). |
+| `PLAID_BALANCE_COOLDOWN_SECONDS` | no | Per-Item minimum between live reads, default 300, allowed 60–86400. |
+| `PLAID_INVESTMENTS_ENABLED` | no | `true` enables the Investments routes. |
+| `PLAID_IOS_REDIRECT_URI` | no | Existing. Also applied to iOS Investments Link tokens. |
+
+### Plaid Dashboard prerequisites (Production)
+
+1. Production access approved for the FinnaCalc team, with **Transactions** and
+   **Investments** enabled for Production, and **Balance** enabled before
+   turning on `PLAID_REALTIME_BALANCE_ENABLED`. Balance and Investments are
+   billed separately from Transactions; confirm pricing in the Dashboard
+   before enabling either flag.
+2. Link customization / use-case and Compliance Center items complete for
+   Investments as well as Transactions, and OAuth institution registration
+   status checked for the brokerages users will pick.
+3. Allowed redirect URI `https://app.finnacalc.com/plaid/ios-oauth` already
+   registered (see Native iOS bank OAuth). Web Link needs no redirect URI: the
+   routes omit it and Plaid Link opens institution OAuth in its own window.
+
+### Migration and cutover order
+
+1. Back up `plaid_items` (row count and a dump restricted to operators; it
+   holds live credentials).
+2. Apply `apps/app/supabase/plaid_item_scope.sql` in the Supabase SQL editor,
+   after `plaid_items.sql`, `plaid_item_limit.sql`, `bank_connection_addon.sql`
+   and `annual_inactivity_cleanup.sql`. It is additive, idempotent and safe
+   for the currently deployed application: that application's inserts get
+   `plaid_env` from the token by trigger and `product` by default, and its
+   five-argument admission function is kept.
+3. Run the postflight from the end of that file:
+   `select plaid_env, product, count(*) from public.plaid_items group by 1, 2;`
+   Expect only `sandbox`/`production` and `transactions`. Existing rows are
+   backfilled from each access token's own environment prefix. A row left with
+   `plaid_env` NULL or `development` cannot be read by any deployment and
+   blocks that user's account deletion (503). Resolve it with the owner:
+   identify the environment from the Plaid Dashboard, then set `plaid_env`
+   explicitly, or remove the Item at Plaid and delete the row. Never guess.
+   Before applying, the migration can be exercised locally against a
+   disposable PGlite engine (no company data):
+   `node apps/app/supabase/tests/plaid-item-scope.mjs <path to @electric-sql/pglite/dist/index.js>`.
+4. Deploy the application with both feature flags unset. Verify
+   `GET /api/plaid/connections` returns `environment` and
+   `capabilities: { realtimeBalance: false, investments: false }`, and that
+   existing banks still refresh, list and disconnect.
+5. Production credentials: set `PLAID_ENV=production`, `PLAID_SECRET` to the
+   Production secret and, to keep account deletion working for users who hold
+   Sandbox Items in the same store, `PLAID_SECRET_SANDBOX`, then redeploy
+   (Vercel applies environment variables per deployment). Sandbox Items then disappear from
+   Production lists and allowances without being deleted.
+6. Enable `PLAID_INVESTMENTS_ENABLED=true`, then
+   `PLAID_REALTIME_BALANCE_ENABLED=true`, each only after the owner approves
+   the rollout and the Dashboard product is enabled. Verify with an isolated
+   Sandbox deployment first; this repository's tests use static fixtures only
+   and create no Items.
+
+### Rollback
+
+Roll back by keeping this build and switching the flags off; do not redeploy
+pre-scope application code against a store that holds Investments rows or
+Items from more than one environment. That older code loads every row
+unscoped: it would refresh Investments Items as banks, count them against the
+bank allowance, and could delete a credential after an `INVALID_ACCESS_TOKEN`
+returned by calling another environment's Item with the wrong secret. If the
+older code must return, first disconnect every Investments Item and keep the
+store single-environment (point `PLAID_ENV` back at the environment of all
+existing rows). The migration itself needs no rollback: its columns, trigger
+and functions are inert to the older code. Reverting the foreign key to
+`ON DELETE CASCADE` is possible but reopens the account-deletion race.
+
+### Known limits
+
+- Update-mode reconnect exists for Investments Items only
+  (`/api/plaid/investments/link-token` with `itemId`). Bank Items that need a
+  new sign-in still use disconnect and link again.
+- Holdings, securities and investment activity are read live and not stored.
+  Early activity reads can be shorter than the institution's full history
+  while Plaid backfills; the API says so rather than claiming completeness.
+- The real-time Balance cooldown is per Item per environment, stored in
+  `plaid_items.balance_refreshed_at`; a failed vendor read still consumes it.
 
 ## Brokerage retirement
 

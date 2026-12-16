@@ -3,15 +3,25 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 const mocks = vi.hoisted(() => ({
     getUser: vi.fn(), deleteUser: vi.fn(), revoke: vi.fn(), items: vi.fn(), transcripts: vi.fn(),
-    loadItems: vi.fn(), itemRemove: vi.fn(), plaidConfigured: vi.fn(),
+    loadItems: vi.fn(), itemRemove: vi.fn(), plaidConfigured: vi.fn(), deleted: new Set<string>(),
     legacyLinks: vi.fn(),
 }))
 vi.mock("@supabase/supabase-js", () => ({ createClient: () => ({
     from: () => ({ select: () => ({ eq: (field: string, owner: string) => ({ limit: () => mocks.legacyLinks(field, owner) }) }) }),
     auth: { getUser: mocks.getUser, admin: { deleteUser: mocks.deleteUser } },
 }) }))
-vi.mock("@/lib/plaid-items", () => ({ deleteAllItems: mocks.items, loadItems: mocks.loadItems }))
-vi.mock("@/lib/plaid", () => ({ getPlaidClient: () => ({ itemRemove: mocks.itemRemove }), isPlaidConfigured: mocks.plaidConfigured }))
+// loadItems feeds the store snapshot; rows default to Sandbox like the
+// migration backfill, and a row deleted by `items` (deleteItem) is gone.
+vi.mock("@/lib/plaid-items", () => ({
+    deleteItem: async (user: string, itemId: string) => { await mocks.items(user, itemId); mocks.deleted.add(itemId) },
+    loadAllItems: async (user: string) => ((await mocks.loadItems(user)) as { itemId: string }[])
+        .filter((item) => !mocks.deleted.has(item.itemId)).map((item) => ({ environment: "sandbox", ...item })),
+}))
+vi.mock("@/lib/plaid", async (original) => ({
+    ...await original<typeof import("@/lib/plaid")>(),
+    getPlaidClient: (environment?: string) => ({ itemRemove: (args: unknown) => mocks.itemRemove(args, environment) }),
+    isPlaidConfigured: mocks.plaidConfigured,
+}))
 vi.mock("@/lib/ai-transcript", () => ({ deleteAllTranscripts: mocks.transcripts }))
 vi.mock("@/lib/apple-revocation", async (original) => ({
     ...await original<typeof import("@/lib/apple-revocation")>(), revokeAppleAuthorization: mocks.revoke,
@@ -37,6 +47,7 @@ beforeEach(() => {
     mocks.deleteUser.mockResolvedValue({ error: null })
     mocks.revoke.mockResolvedValue(undefined)
     mocks.items.mockResolvedValue(undefined)
+    mocks.deleted.clear()
     mocks.loadItems.mockResolvedValue([])
     mocks.itemRemove.mockResolvedValue({})
     mocks.plaidConfigured.mockReturnValue(true)
@@ -105,7 +116,8 @@ describe("account deletion", () => {
     it("removes live Plaid Items before discarding access tokens or deleting the account", async () => {
         mocks.loadItems.mockResolvedValue([{ itemId: "bank", accessToken: "bank-token" }])
         expect((await POST(request())).status).toBe(200)
-        expect(mocks.itemRemove).toHaveBeenCalledWith({ access_token: "bank-token" })
+        expect(mocks.itemRemove).toHaveBeenCalledWith({ access_token: "bank-token" }, "sandbox")
+        expect(mocks.items).toHaveBeenCalledWith("account-being-deleted", "bank")
         expect(mocks.itemRemove.mock.invocationCallOrder[0]).toBeLessThan(mocks.items.mock.invocationCallOrder[0])
         expect(mocks.items.mock.invocationCallOrder[0]).toBeLessThan(mocks.deleteUser.mock.invocationCallOrder[0])
     })
@@ -121,5 +133,38 @@ describe("account deletion", () => {
         mocks.itemRemove.mockRejectedValue({ response: { data: { error_code: code } } })
         expect((await POST(request())).status).toBe(200)
         expect(mocks.deleteUser).toHaveBeenCalledOnce()
+    })
+    it("revokes each Item with its own environment's client and retains the account when one is unreachable", async () => {
+        mocks.loadItems.mockResolvedValue([
+            { itemId: "sandbox-bank", accessToken: "access-sandbox-1", environment: "sandbox" },
+            { itemId: "production-brokerage", accessToken: "access-production-2", environment: "production", product: "investments" },
+        ])
+        mocks.plaidConfigured.mockImplementation((environment?: string) => environment !== "production")
+        expect((await POST(request())).status).toBe(503)
+        expect(mocks.itemRemove).not.toHaveBeenCalled()
+        expect(mocks.items).not.toHaveBeenCalled()
+        expect(mocks.deleteUser).not.toHaveBeenCalled()
+
+        mocks.plaidConfigured.mockReturnValue(true)
+        expect((await POST(request())).status).toBe(200)
+        expect(mocks.itemRemove.mock.calls).toEqual([
+            [{ access_token: "access-sandbox-1" }, "sandbox"], [{ access_token: "access-production-2" }, "production"],
+        ])
+    })
+    it("retains the account when a legacy Item's environment is unknown", async () => {
+        mocks.loadItems.mockResolvedValue([{ itemId: "legacy", accessToken: "opaque", environment: null }])
+        expect((await POST(request())).status).toBe(503)
+        expect(mocks.itemRemove).not.toHaveBeenCalled()
+        expect(mocks.deleteUser).not.toHaveBeenCalled()
+    })
+    it("retains the account when an Item is linked after the removal snapshot", async () => {
+        let reads = 0
+        mocks.loadItems.mockImplementation(async () => (++reads === 1
+            ? [{ itemId: "bank", accessToken: "access-sandbox-1" }]
+            : [{ itemId: "bank", accessToken: "access-sandbox-1" }, { itemId: "late", accessToken: "access-sandbox-2" }]))
+        expect((await POST(request())).status).toBe(409)
+        expect(mocks.items).toHaveBeenCalledOnce()
+        expect(mocks.itemRemove).toHaveBeenCalledOnce()
+        expect(mocks.deleteUser).not.toHaveBeenCalled()
     })
 })

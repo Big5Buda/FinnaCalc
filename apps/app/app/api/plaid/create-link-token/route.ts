@@ -5,7 +5,7 @@ import { NextResponse } from "next/server"
 import { CountryCode, Products } from "plaid"
 import { getPlaidClient, isPlaidConfigured } from "@/lib/plaid"
 import { bankConnectionAllowance } from "@/lib/bank-allowance"
-import { BankConnectionLimitError, loadItems } from "@/lib/plaid-items"
+import { BankConnectionLimitError, loadItems, PlaidStoreUnavailableError } from "@/lib/plaid-items"
 
 // Each feature links its own Item with just the product it needs.
 const PRODUCT_MAP: Record<string, Products> = {
@@ -78,6 +78,9 @@ export async function POST(req: Request) {
         })
         return NextResponse.json({ link_token: response.data.link_token })
     } catch (err: any) {
+        if (err instanceof PlaidStoreUnavailableError) {
+            return NextResponse.json({ error: err.message, code: "plaid_unavailable" }, { status: 503 })
+        }
         const message =
             err?.response?.data?.error_message || err?.message || "Failed to create link token."
         return NextResponse.json({ error: message }, { status: 500 })

@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server"
 import { createClient } from "@supabase/supabase-js"
-import { deleteAllItems, loadItems } from "@/lib/plaid-items"
-import { getPlaidClient, isPlaidConfigured } from "@/lib/plaid"
+import { deleteItem, loadAllItems } from "@/lib/plaid-items"
+import { getPlaidClient, isPlaidConfigured, isPlaidEnvironment, plaidErrorCode, type PlaidEnvironment } from "@/lib/plaid"
 import { deleteAllTranscripts } from "@/lib/ai-transcript"
 import { AppleIdentityMismatchError, revokeAppleAuthorization } from "@/lib/apple-revocation"
 
@@ -81,23 +81,33 @@ export async function POST(req: NextRequest) {
     // Revoke live Plaid Items before their access tokens disappear. A failed
     // removal keeps the account and its credentials available for a retry;
     // deleting the rows first would strand a billable, still-authorized Item.
+    // Every environment and product is covered, each Item with its own
+    // environment's secret. If any Item's environment cannot be called from
+    // this deployment (unknown legacy row, or the other environment's secret
+    // is not configured) nothing is revoked and the account is retained: the
+    // auth delete would cascade those rows away with no way left to stop them.
     try {
-        const items = await loadItems(userData.user.id)
-        if (items.length > 0) {
-            if (!isPlaidConfigured()) {
-                return NextResponse.json({ error: "Bank disconnection is temporarily unavailable. Your account has not been deleted. Please try again." }, { status: 503 })
-            }
-            const plaid = getPlaidClient()
-            for (const item of items) {
-                try {
-                    await plaid.itemRemove({ access_token: item.accessToken })
-                } catch (error) {
-                    const code = (error as { response?: { data?: { error_code?: string } } })?.response?.data?.error_code
-                    if (code !== "ITEM_NOT_FOUND" && code !== "INVALID_ACCESS_TOKEN") throw error
-                }
-            }
+        const items = await loadAllItems(userData.user.id)
+        const unreachable = items.some((item) => !isPlaidEnvironment(item.environment) || !isPlaidConfigured(item.environment))
+        if (unreachable) {
+            return NextResponse.json({ error: "Bank disconnection is temporarily unavailable. Your account has not been deleted. Please try again." }, { status: 503 })
         }
-        await deleteAllItems(userData.user.id)
+        for (const item of items) {
+            try {
+                await getPlaidClient(item.environment as PlaidEnvironment).itemRemove({ access_token: item.accessToken })
+            } catch (error) {
+                const code = plaidErrorCode(error)
+                if (code !== "ITEM_NOT_FOUND" && code !== "INVALID_ACCESS_TOKEN") throw error
+            }
+            // Per row, after its own removal: a credential is never deleted
+            // for an Item that was not revoked.
+            await deleteItem(userData.user.id, item.itemId)
+        }
+        // An Item linked while this ran was not in the snapshot and is still
+        // live. Retain the account rather than cascade its credential away.
+        if ((await loadAllItems(userData.user.id)).length > 0) {
+            return NextResponse.json({ error: "A connection was added while your account was being deleted. Your account has not been deleted. Please try again." }, { status: 409 })
+        }
     } catch {
         console.error("[/api/account/delete] Bank disconnection failed; account retained for retry.")
         return NextResponse.json({ error: "Couldn't disconnect your banks. Your account has not been deleted. Please try again." }, { status: 502 })
