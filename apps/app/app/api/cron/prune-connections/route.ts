@@ -3,7 +3,7 @@ import { activityAdmin, missingActivityMigration } from "@/lib/connection-activi
 import { verifiedInactivityPlan, annualCleanupIO, repairConfirmedCleanup } from "@/lib/connection-inactivity"
 import { runAnnualCleanup } from "@/lib/annual-inactivity-runner"
 import { paidFeatureError } from "@/lib/paid-feature-access"
-import { getSnapTrade, isSnapTradeConfigured } from "@/lib/snaptrade"
+import { activeSnapTradeClientId, getSnapTrade, isSnapTradeConfigured } from "@/lib/snaptrade"
 import { SnaptradeError } from "snaptrade-typescript-sdk"
 import { deleteSession } from "@/lib/snaptrade-session"
 export const dynamic = "force-dynamic"
@@ -38,11 +38,17 @@ export async function GET(req: NextRequest) {
             }
         }
     }
-    if(isSnapTradeConfigured) {
-        const {data,error}=await db.from("snaptrade_users").select("user_id,st_user_id,client_id,last_seen_at").lte("last_seen_at",freeCutoff).limit(100)
+    // Only sessions under the ACTIVE key are pruned. A session recorded under an
+    // inactive key is preserved untouched for a possible reversal; if the active
+    // key itself is unavailable, nothing is pruned.
+    let activeClientId: string | null = null
+    try {activeClientId=isSnapTradeConfigured?activeSnapTradeClientId():null} catch {activeClientId=null}
+    if(activeClientId) {
+        const {data,error}=await db.from("snaptrade_users").select("user_id,st_user_id,client_id,last_seen_at").eq("client_id",activeClientId).lte("last_seen_at",freeCutoff).limit(100)
         if(error) return NextResponse.json({error:"Connection activity unavailable."},{status:503})
         for(const row of data??[]) {
             if(Date.now()-now>50000) break
+            if(row.client_id!==activeClientId) continue
             try {
                 const plan=await verifiedInactivityPlan(row.user_id)
                 // Annual accounts always wait for 60d and the new policy acknowledgment;
@@ -53,7 +59,7 @@ export async function GET(req: NextRequest) {
                     if(!denied || denied.status!==403) continue
                 }
                 // Activity/new identity after selection cancels a free removal too.
-                const {data:current,error}=await db.from("snaptrade_users").select("last_seen_at,st_user_id,client_id").eq("user_id",row.user_id).maybeSingle()
+                const {data:current,error}=await db.from("snaptrade_users").select("last_seen_at,st_user_id,client_id").eq("user_id",row.user_id).eq("client_id",row.client_id).maybeSingle()
                 if(error || !current || !current.last_seen_at || current.last_seen_at>freeCutoff || current.st_user_id!==row.st_user_id || current.client_id!==row.client_id) continue
                 try {await getSnapTrade({clientId:row.client_id}).authentication.deleteSnapTradeUser({userId:row.st_user_id})}
                 catch(e) {if(!(e instanceof SnaptradeError) || e.status!==404) throw e}

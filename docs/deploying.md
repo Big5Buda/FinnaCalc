@@ -238,9 +238,15 @@ Rolling back is step 6 in reverse and takes minutes.
 
 Apply the additive ownership migration before deploying key-aware routes, then
 verify with the original registration key before enabling production registration.
-The existing sensitive key pair stays in place; an explicit Production flag
-selects the staged NEXT pair only for new users. Follow the exact preparation,
-verification and rollback sequence in [SnapTrade key cutover](snaptrade-key-cutover.md).
+Both sensitive key pairs stay in place. `SNAPTRADE_USE_PRODUCTION_KEY=true`
+(Production only) makes the NEXT pair the **active key**; otherwise the original
+Test pair is active (the current state). Since December 2026 every account, new
+or existing, uses a session under the active key; sessions under the other key
+are preserved for reversal but never used. Deploy the isolation-aware backend,
+then apply `apps/app/supabase/snaptrade_key_isolation.sql` (composite primary
+key `(user_id, client_id)`, unique `st_user_id`, exact-owner deletion RPC).
+Follow the preparation, verification, ordering and reversal notes in
+[SnapTrade key cutover](snaptrade-key-cutover.md#active-key-session-isolation-december-2026).
 
 ## Data left on the old origin
 

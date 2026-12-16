@@ -39,31 +39,24 @@ owned by `FINNACALC-TEST-PKUEY`. The newly created production Client ID is
 
 ## Routing and preservation
 
+> **Superseded in part (December 2026): active-key isolation.** The rules in
+> this section and in "Expand, deploy, verify, activate" describe the
+> September design, where every user stayed on their recorded key and the flag
+> chose the key for new registrations only. The current rule is in
+> [Active-key session isolation](#active-key-session-isolation-december-2026)
+> below. Credential slots and the flag's spelling are unchanged.
+
 - `SNAPTRADE_CLIENT_ID` / `SNAPTRADE_CONSUMER_KEY`: existing test key, retained
   unchanged in Vercel. Its sensitive values do not need to be revealed or copied.
 - `SNAPTRADE_NEXT_CLIENT_ID` / `SNAPTRADE_NEXT_CONSUMER_KEY`: approved new
   production pair, stored as sensitive server-only **Production** variables.
 - `SNAPTRADE_USE_PRODUCTION_KEY`: only the exact string `true` selects the NEXT
-  pair for **new registrations**. Absent, `false`, or malformed values select
-  the original pair. Do not set the flag or NEXT secrets in Preview.
+  pair as the **active key**. Absent, `false`, or malformed values select
+  the original (Test) pair. Do not set the flag or NEXT secrets in Preview.
 
-Stored owners always resolve their matching complete pair, regardless of the
-registration flag. Staging NEXT alone does not register users there. Rolling
-back the flag does not disable already-created production users. A selected
-registration pair that is incomplete fails without falling back to another key.
-
-All existing users continue using their recorded key, including new connections,
-repairs, reads, disconnects and account deletion. (FinnaCalc is view-only since
-September 24, 2026; see [app-store.md](app-store.md#view-only-brokerage--september-24-2026).) Changing the registration
-flag affects only new users. Missing/unknown ownership or a missing owning key
-fails without replacing the session or deleting credentials. Catalog caches and
-webhook verification are separated by key. Signed user events must also match
-the stored user's Client ID; unknown/deleted users are acknowledged without action.
-
-This release does not transfer existing users between keys, create a second
-mapping for them, migrate local history, change their trading permission or
-delete their existing connections. Such a migration needs a separately verified
-vendor transfer or an explicit user reconnection flow.
+(September design, superseded.) Stored owners always resolved their matching
+complete pair, regardless of the registration flag, and changing the flag
+affected only new users.
 
 ## Expand, deploy, verify, activate
 
@@ -104,6 +97,83 @@ vendor transfer or an explicit user reconnection flow.
    Retain the test key's webhook configuration; configure production delivery to
    the verified receiver too. The receiver accepts both keys only for their own
    stored users. Sandbox testing continues through the test namespace.
+
+## Active-key session isolation (December 2026)
+
+Every account, new or existing, uses a SnapTrade session under the **active
+key** (currently the original Test pair, i.e. `SNAPTRADE_USE_PRODUCTION_KEY`
+not exactly `true`). This holds even for a user whose recorded mapping belongs
+to the production key.
+
+- **Storage.** `snaptrade_users` holds at most one session per app user *per
+  Client ID*: primary key `(user_id, client_id)`, `st_user_id` unique. A user
+  with only a production mapping gets a separate Test registration the next
+  time they connect; their production row and its vendor connections stay
+  exactly as they were, unread and unused, so switching the active key back
+  restores them. No vendor migration, no relabeling, no row is updated.
+- **Reads, connect, repair, trading status** load only the active key's row
+  (`loadSession`). An existing active-key session is reused. An inactive key's
+  credentials, connections and data are never served and nothing falls back to
+  them: an inactive-only user reads as "not connected" and no vendor request is
+  made. If the active pair is incomplete, the request fails closed; it never
+  uses the other key.
+- **Disconnect** revokes only the active key's session. Inactive rows remain.
+- **Account deletion** revokes *every* stored session, each with its own
+  recorded key, then removes each row through the exact-owner RPC. If any
+  session's key is unavailable or unknown, nothing is revoked and the account is
+  retained (the guard trigger also refuses the `auth.users` cascade).
+- **Dormant pruning (cron) and annual cleanup** target only active-key sessions.
+  An inactive production mapping is never pruned or claimed; with the active key
+  unavailable, nothing is pruned.
+- **Webhooks** are unchanged: a signature must match the stored owner's Client
+  ID for that SnapTrade user, active or inactive. Events are logged only.
+- **Caches** were already key-partitioned: SDK clients and the broker catalog
+  by Client ID, activity snapshots by a fingerprint including Client ID and
+  SnapTrade user ID, symbol/instrument metadata by SDK client. The catalog now
+  always uses the active key.
+- **Signup race.** Registration inserts without an ON CONFLICT target; the
+  composite key admits the first writer, a loser deletes its own unreferenced
+  vendor registration and returns the winner.
+- **Exact-owner RPC.** `delete_snaptrade_session(user, client, st_user)` locks
+  the `(user, client)` row, refuses a different SnapTrade user
+  (`owner_changed`), requires all three arguments, and cannot delete another
+  key's row. Same signature, still service_role only.
+
+### Migration: `apps/app/supabase/snaptrade_key_isolation.sql`
+
+Additive and re-runnable. It verifies `client_id` is present and NOT NULL,
+replaces the `user_id` primary key with `(user_id, client_id)` (aborts on any
+other primary-key shape), creates a unique `st_user_id` index only if no valid
+single-column unique index exists (live production lacks one; the bootstrap
+SQL has one), and redefines the deletion RPC. Rows are not modified. A
+pre-existing duplicate `st_user_id` aborts the whole transaction unchanged.
+
+Order (operator-run; this change performs no live operation):
+
+1. Deploy the isolation-aware backend first. It works on both schemas: on the
+   old `user_id` key, a user holding a production row who tries to connect
+   under Test fails closed and the just-made registration is deleted; existing
+   active-key users are unaffected.
+2. Apply the SQL as postgres. Verify counts only:
+   `select client_id, count(*) from public.snaptrade_users group by client_id;`
+   (pre-migration live inventory: 3 Test, 1 production), the composite primary
+   key, the unique `st_user_id` index, RLS enabled, and that only service_role
+   can execute the RPC. Never print `st_user_secret`.
+3. Do not apply the SQL while pre-isolation code still serves traffic: its
+   `ON CONFLICT (user_id)` registration fails after the vendor registration,
+   leaving an unreferenced SnapTrade user; its single-row reads fail closed for
+   users holding two rows. Its deletes go through the exact-owner RPC and cannot
+   remove the wrong row.
+
+Reversal: set `SNAPTRADE_USE_PRODUCTION_KEY=true` in Production and redeploy;
+users' preserved production sessions become active again and their Test
+sessions are preserved in turn. Keep both key pairs while either owns rows.
+There is no schema rollback step; the composite key is required once any user
+holds two rows.
+
+Local evidence: `npm run test --workspace @finnacalc/app -- lib/__tests__/snaptrade-key-ownership.test.ts app/api/account/delete`
+(offline SDK transport) and `node apps/app/scripts/check-snaptrade-key-isolation.mjs`
+(embedded PostgreSQL, bootstrap and live production shapes, applied twice).
 
 ## Webhook delivery limits
 

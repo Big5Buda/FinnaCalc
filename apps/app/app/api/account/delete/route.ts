@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server"
 import { createClient } from "@supabase/supabase-js"
 import { SnaptradeError } from "snaptrade-typescript-sdk"
 import { getSnapTrade, isSnapTradeConfigured } from "@/lib/snaptrade"
-import { deleteSession, loadSession } from "@/lib/snaptrade-session"
+import { deleteSession, loadAllSessions } from "@/lib/snaptrade-session"
 import { deleteAllItems, loadItems } from "@/lib/plaid-items"
 import { getPlaidClient, isPlaidConfigured } from "@/lib/plaid"
 import { deleteAllTranscripts } from "@/lib/ai-transcript"
@@ -71,15 +71,19 @@ export async function POST(req: NextRequest) {
 
     // Require SnapTrade to accept deletion before the credentials cascade
     // away. Otherwise a failed request strands a live brokerage connection
-    // with no stored identity available for retry. Vendor cleanup is queued.
+    // with no stored identity available for retry. Every stored session is
+    // revoked, including ones recorded under an inactive key, each with its
+    // own key. If any owning key is unavailable nothing is revoked and the
+    // account is retained (the guard trigger also refuses the cascade).
     try {
-        const session = await loadSession(userData.user.id)
-        if (session && !isSnapTradeConfigured) {
+        const sessions = await loadAllSessions(userData.user.id)
+        if (sessions.length > 0 && !isSnapTradeConfigured) {
             return NextResponse.json({ error: "Brokerage disconnection is temporarily unavailable. Your account has not been deleted. Please try again or contact support." }, { status: 503 })
         }
-        if (session) {
+        const owned = sessions.map((session) => ({ session, st: getSnapTrade(session) }))
+        for (const { session, st } of owned) {
             try {
-                await getSnapTrade(session).authentication.deleteSnapTradeUser({ userId: session.userId })
+                await st.authentication.deleteSnapTradeUser({ userId: session.userId })
             } catch (error) {
                 // A prior accepted vendor deletion followed by a database or
                 // bank failure must not prevent another deletion attempt.
