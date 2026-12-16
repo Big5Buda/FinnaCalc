@@ -237,8 +237,8 @@ export function InvestingSection() {
             ground="bg-section-investing"
             onColor
             lockupSuffix="Investing"
-            headline="Live prices, your actual holdings, ten years of filings."
-            copy="Watch the market, read the SEC filings for yourself, follow your own cost basis. Connect view-only, or separately authorize your own stock and ETF orders where trading is enabled for supported cash accounts. Your brokerage handles execution and holds your money and securities."
+            headline="Follow the markets and track your holdings."
+            copy="Build a watchlist, read SEC filings and enter your holdings in a manual portfolio. Update prices and costs in your browser to see how your investments have changed."
             href={signUpUrl()}
             ctaLabel="Get started with Investing"
             flip

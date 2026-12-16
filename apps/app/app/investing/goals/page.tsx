@@ -1,14 +1,10 @@
 "use client"
 
-import Link from "next/link"
 import { useEffect, useState, type FormEvent } from "react"
 import { Check, Pencil, Plus, Trash2, X } from "lucide-react"
 import { cn } from "@/lib/utils"
 import { calcValue, compactMoney, fixed } from "@/lib/format"
 import { GOAL_EMOJI_PALETTE, GOAL_RING_PALETTE, goalRingColor, suggestGoalEmoji } from "@/lib/budget/goals"
-import { marketStats } from "@/lib/investing/market"
-import { accounts as fetchAccounts, orders as fetchOrders, type Order } from "@/lib/investing/snaptrade"
-import { holdings, provisionalPositions, type Holding } from "@/lib/investing/analytics"
 import { GoalRing } from "@/components/budget/charts"
 import { Button, Notice } from "@/components/ui/primitives"
 import { PageBar, PageBody } from "@/components/shell/surface"
@@ -39,33 +35,9 @@ type InvestingGoal = {
     targetValue: number
 }
 
-function measure(goal: InvestingGoal, rows: Holding[]): { current: number; target: number; fraction: number } {
-    const scoped = goal.symbols.length
-        ? rows.filter((row) => goal.symbols.includes(row.symbol))
-        : rows
-    const value = scoped.reduce((sum, row) => sum + row.value, 0)
-
-    if (goal.targetKind === "amount") {
-        const target = goal.targetValue
-        return { current: value, target, fraction: target > 0 ? Math.min(value / target, 1) : 0 }
-    }
-
-    // Percent goals measure gain against cost, which is value − unrealized.
-    const gain = scoped.reduce((sum, row) => sum + (row.openPnl ?? 0), 0)
-    const cost = value - gain
-    const pct = cost > 0 ? (gain / cost) * 100 : 0
-    return {
-        current: pct,
-        target: goal.targetValue,
-        fraction: goal.targetValue > 0 ? Math.min(Math.max(pct / goal.targetValue, 0), 1) : 0,
-    }
-}
-
 export default function InvestingGoalsPage() {
     const [goals, setGoals] = useState<InvestingGoal[]>([])
     const [ready, setReady] = useState(false)
-    const [rows, setRows] = useState<Holding[]>([])
-    const [connected, setConnected] = useState<boolean | null>(null)
     const [editing, setEditing] = useState<InvestingGoal | null>(null)
     const [adding, setAdding] = useState(false)
 
@@ -88,47 +60,6 @@ export default function InvestingGoalsPage() {
         }
     }, [goals, ready])
 
-    useEffect(() => {
-        let active = true
-        ;(async () => {
-            try {
-                const response = await fetchAccounts()
-                if (!active) return
-                setConnected(response.accounts.length > 0)
-                if (response.accounts.length === 0) return
-
-                const orderResponses = await Promise.all(
-                    response.accounts.map((account) =>
-                        fetchOrders(account.id).catch(() => ({ orders: [] as Order[] }))
-                    )
-                )
-                const allOrders = orderResponses.flatMap((entry) => entry.orders)
-                const positions = [
-                    ...response.positions,
-                    ...provisionalPositions(allOrders, response.positions.map((p) => p.symbol)),
-                ]
-                const unpriced = [
-                    ...new Set(
-                        positions
-                            .filter((p) => p.marketValue === null && p.price === null)
-                            .map((p) => p.symbol.toUpperCase())
-                    ),
-                ].slice(0, 6)
-                let prices: Record<string, number> = {}
-                if (unpriced.length > 0) {
-                    const stats = await marketStats(unpriced).catch(() => ({ stats: [] }))
-                    prices = Object.fromEntries(stats.stats.map((s) => [s.symbol.toUpperCase(), s.price]))
-                }
-                if (active) setRows(holdings(positions, prices))
-            } catch {
-                if (active) setConnected(false)
-            }
-        })()
-        return () => {
-            active = false
-        }
-    }, [])
-
     return (
         <>
             <PageBar
@@ -136,22 +67,7 @@ export default function InvestingGoalsPage() {
                 title="Investing goals"
             />
             <PageBody className="flex w-full max-w-5xl flex-col gap-5">
-            <header className="flex flex-col gap-1">
-                <p className="text-sm text-muted-foreground">
-                    A target for the portfolio, or for the part of it you choose. Measured against your live
-                    holdings.
-                </p>
-            </header>
-
-            {connected === false && (
-                <Notice tone="info">
-                    No brokerage connected, so goals have nothing to measure against.{" "}
-                    <Link href="/investing/portfolio" className="font-semibold text-primary">
-                        Connect one
-                    </Link>{" "}
-                    and these fill in.
-                </Notice>
-            )}
+                <Notice tone="info">Saved targets are available. Progress tracking is paused while brokerage connections are unavailable.</Notice>
 
             {!adding && !editing && (
                 <Button className="self-start" onClick={() => setAdding(true)}>
@@ -194,26 +110,22 @@ export default function InvestingGoalsPage() {
             ) : (
                 <ul className="flex flex-col gap-3">
                     {goals.map((goal) => {
-                        const m = measure(goal, rows)
                         const color = goalRingColor(goal.ringColorHex) ?? "rgb(var(--positive))"
                         return (
                             <li
                                 key={goal.id}
                                 className="flex items-center gap-4 rounded-card border-[1.5px] border-border bg-card p-4"
                             >
-                                <GoalRing fraction={m.fraction} color={color} size={56}>
+                                <GoalRing fraction={0} color={color} size={56}>
                                     {goal.emoji || suggestGoalEmoji(goal.name)}
                                 </GoalRing>
                                 <div className="flex min-w-0 flex-1 flex-col gap-0.5">
                                     <p className="truncate text-sm font-semibold text-foreground">{goal.name}</p>
                                     <p className="figure text-[11px] font-normal text-muted-foreground">
                                         {goal.targetKind === "amount"
-                                            ? `${compactMoney(m.current)} / ${compactMoney(m.target)}`
-                                            : `${fixed(m.current, 1)}% / ${fixed(m.target, 1)}% gain`}
+                                            ? `${compactMoney(goal.targetValue)}`
+                                            : `${fixed(goal.targetValue, 1)}% gain`}
                                         {goal.symbols.length > 0 ? ` · ${goal.symbols.join(", ")}` : " · whole portfolio"}
-                                    </p>
-                                    <p className={cn("figure text-[11px] font-normal text-positive")}>
-                                        {Math.round(m.fraction * 100)}% there
                                     </p>
                                 </div>
                                 <div className="flex shrink-0 gap-2">

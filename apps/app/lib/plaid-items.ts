@@ -6,8 +6,7 @@ import { createClient, type SupabaseClient } from "@supabase/supabase-js"
  * A Plaid access_token is the long-lived credential for one linked
  * institution. It lives in the `plaid_items` table (supabase/plaid_items.sql),
  * keyed to the signed-in Supabase user and readable only with the
- * service_role key (RLS enabled, no policies) — the same arrangement
- * lib/snaptrade-session.ts uses for brokerage credentials.
+ * service_role key (RLS enabled, no policies).
  *
  * Before this existed, every Plaid route exchanged a fresh public_token, made
  * one call, and discarded the token, so a linked bank could never be re-read:

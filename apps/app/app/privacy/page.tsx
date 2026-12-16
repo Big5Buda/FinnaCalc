@@ -46,12 +46,11 @@ export default function PrivacyPage() {
                             "Device information such as OS version",
                         ]}
                     />
-                    <Sub>Bank &amp; Brokerage Connections</Sub>
+                    <Sub>Bank Connections</Sub>
                     <Bullets
                         items={[
-                            "Bank and brokerage links run through Plaid and SnapTrade. Your bank credentials go to them directly and never touch FinnaCalc's servers",
+                            "Bank links run through Plaid. Your bank credentials go to Plaid directly and never touch FinnaCalc's servers",
                             "Imported transactions and holdings are stored on your device. Optional AI questions can share portfolio holdings and weights with Google. FinnaBot can receive a selected budget summary with Budgeting Plus, portfolio context with Investing Plus, or both with Pro, where available and after AI-sharing permission. Financial details included in messages or responses are kept in conversation records",
-                            "We temporarily cache brokerage activity records, including dividends, in server memory to show dividend history and reduce repeat requests. A cached record can be reused for up to two days, including a dated copy during an outage. We check current account access before returning records. These cache records are not written to our database.",
                         ]}
                     />
                     <P>
@@ -82,7 +81,7 @@ export default function PrivacyPage() {
                     </P>
                     <LeadBullets
                         items={[
-                            ["Service Providers:", "Supabase (accounts), Plaid and SnapTrade (bank/brokerage links, under their own privacy policies), Google (AI responses for FinnaBot, which receives the message you send plus any budget snapshot or portfolio holdings and weights that conversation carries), and market-data providers that receive the ticker symbols you view. Public website charts and market widgets are embedded from TradingView, which receives normal connection information such as your IP address and viewed symbols under its own privacy policy; FinnaCalc does not send your manually entered share counts, costs or portfolio values to those widgets"],
+                            ["Service Providers:", "Supabase (accounts), Plaid (bank links, under their own privacy policies), Google (AI responses for FinnaBot, which receives the message you send plus any budget snapshot or portfolio holdings and weights that conversation carries), and market-data providers that receive the ticker symbols you view. Public website charts and market widgets are embedded from TradingView, which receives normal connection information such as your IP address and viewed symbols under its own privacy policy; FinnaCalc does not send your manually entered share counts, costs or portfolio values to those widgets"],
                             ["Purchases:", "Payment is handled by whichever processor you subscribe through, Apple for in-app purchases or Stripe on our website. They hold your card details. FinnaCalc stores subscription identifiers, product, status, and purchase or expiry dates linked to your account to verify access. Each Apple subscription belongs to one FinnaCalc account"],
                             ["Legal Requirements:", "When required by law or to protect rights and safety"],
                             ["Business Transfers:", "In connection with a merger, acquisition, or sale of assets"],
@@ -103,7 +102,7 @@ export default function PrivacyPage() {
                 </Section>
 
                 <Section icon={Shield} tint="text-accent-orange" title="Data Security">
-                    <P>App activity timestamps and confirmed connection-removal records are used to manage inactive connections and show a notice when you return. Free brokerage connections may be disconnected after 45 days of inactivity; connections for active annual subscribers who acknowledge the policy may be disconnected after 60 days. This does not cancel subscriptions. Reconnection remains available with the required active plan. Removal records are account-scoped and removed when the account is deleted.</P>
+                    <P>App activity timestamps and confirmed connection-removal records are used to manage inactive connections and show a notice when you return. Bank connections for active annual subscribers who acknowledge the policy may be disconnected after 60 days. This does not cancel subscriptions. Reconnection remains available with the required active plan. Removal records are account-scoped and removed when the account is deleted.</P>
                     <P>
                         We use sensible technical and organizational safeguards to protect your information
                         from unauthorized access, alteration, disclosure, or loss.
@@ -114,7 +113,7 @@ export default function PrivacyPage() {
                             "AI conversation records are stored on our servers and scheduled for automatic deletion after 30 days by an hourly cleanup. A record holds your message, any portfolio context carried in it, and the model's responses, including text screened out before it reached you. Signed-in records are linked to your account and also deleted when you delete your account. Signed-out records have no account identifier but may contain details you include. This cleanup applies to our active transcript database; provider records and backups follow their separate retention policies",
                             "We record the most recent use of connected accounts and whether an investing subscription is active to manage those connections. Feedback is sent to our team through Resend with the contact details you provide, app version, and your account identifier when signed in",
                             "SSL/TLS encryption for everything sent to our services",
-                            "Bank credentials handled only by Plaid and SnapTrade, never by FinnaCalc",
+                            "Bank credentials handled only by Plaid, never by FinnaCalc",
                             "Limited access to personal information on a need-to-know basis",
                             "Secure hosting infrastructure",
                         ]}

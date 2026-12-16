@@ -21,7 +21,7 @@ import { PageBar, PageBody } from "@/components/shell/surface"
 export const metadata: Metadata = {
     title: "About",
     description:
-        "One app for your whole financial life: budgeting with your bank connected, investing with your brokerage connected, a real tax estimator, lessons that explain it, and the calculators FinnaCalc started with.",
+        "One app for your whole financial life: budgeting with your bank connected, stock research, a real tax estimator, lessons that explain it, and the calculators FinnaCalc started with.",
 }
 
 const OFFER: { icon: LucideIcon; tint: string; title: string; body: string }[] = [
@@ -35,7 +35,7 @@ const OFFER: { icon: LucideIcon; tint: string; title: string; body: string }[] =
         icon: TrendingUp,
         tint: "text-primary",
         title: "Investing",
-        body: "Connect a brokerage to see your portfolio and order history, follow markets and news, and explore company financials. View-only access is available; where enabled, separately authorized trading lets you review and confirm your own stock and ETF orders for supported cash accounts.",
+        body: "Track a manual portfolio, follow markets and news, and explore company financials. FinnaCalc does not place trades or hold your money.",
     },
     {
         icon: FileText,
@@ -119,8 +119,8 @@ export default function AboutPage() {
                         Empowering Smart Financial Decisions
                     </h1>
                     <p className="text-xl text-muted-foreground">
-                        One app for your whole financial life: budgeting with your bank connected, investing
-                        with your brokerage connected, a real tax estimator, lessons that explain it, and the
+                        One app for your whole financial life: budgeting with your bank connected, stock research,
+                        a real tax estimator, lessons that explain it, and the
                         calculators FinnaCalc started with.
                     </p>
                 </section>

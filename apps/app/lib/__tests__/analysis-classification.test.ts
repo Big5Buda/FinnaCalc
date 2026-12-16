@@ -1,7 +1,6 @@
 import { beforeEach,describe,it,expect,vi } from 'vitest'
 vi.mock('../public-market/cache',()=>({limitedSEC:async(f:()=>unknown)=>f(),publicMany:async(_s:unknown,_g:unknown,_ttl:unknown,load:()=>Promise<Record<string,unknown>>)=>Object.fromEntries(Object.entries(await load()).map(([k,value])=>[k,{value}]))}))
 import { analysisClassification,classificationFromSubmission,industryForSIC } from '../public-market/classification'
-import { instrumentMetadata } from '../snaptrade-instrument-metadata'
 import taxonomy from '../public-market/data/analysis-taxonomy-v1.json'
 import pins from '../public-market/data/analysis-issuer-pins-v1.json'
 import { SECTORS,SECTOR_UNIVERSE } from '../investing/catalog'
@@ -14,5 +13,4 @@ describe('separate public Analysis classification',()=>{
  it('quarantine/ETF needs no provider fetch or amount transport',async()=>{const fetch=vi.fn(()=>{throw new Error('network forbidden')});vi.stubGlobal('fetch',fetch);for(const s of ['PARA','XOM','HES','EA','WBD','SPY','VOO']){const a=await analysisClassification(s);expect(a.status).not.toBe('classified');expect(a).not.toHaveProperty('accountId');expect(a).not.toHaveProperty('amount')};expect(fetch).not.toHaveBeenCalled()})
  it('classification fetch is one SEC submissions call, never full stock/quote/history/facts',async()=>{const fetch=vi.fn(async(_url:unknown)=>({ok:true,json:async()=>({cik:320193,name:'Apple Inc.',tickers:['AAPL'],sic:'3571',sicDescription:'Electronic Computers'})}));vi.stubGlobal('fetch',fetch);expect((await analysisClassification('AAPL')).status).toBe('classified');expect(fetch).toHaveBeenCalledTimes(1);expect(fetch.mock.calls[0]?.[0]).toBe(pin.sourceUrl)})
  it('preserves7 legacy sectors and105 catalog entries',()=>{expect(SECTORS.map(x=>x.name)).toEqual(['Technology','Healthcare','Financials','Consumer','Energy','Communication','Industrials']);expect(SECTOR_UNIVERSE.flatMap(s=>s.stocks).length).toBe(105)})
- it('instrument unknown stays unknown and bond/crypto metadata never supplies a price multiplier',()=>{expect(instrumentMetadata({kind:'unknown'}).assetType).toBe('unknown');expect(instrumentMetadata({kind:'bond',id:'instrument'})).toEqual({assetType:'bond',instrumentKind:'bond',securityId:'instrument',securityIdSource:'snaptradeInstrument'});expect(instrumentMetadata({kind:'crypto'}).assetType).toBe('crypto');expect(instrumentMetadata({kind:'stock'}).securityId).toBeNull();expect(instrumentMetadata({kind:'stock',id:123,symbol:'AAPL'}).securityIdSource).toBeNull();expect(instrumentMetadata({kind:'stock',id:'',symbol:'AAPL'}).securityIdSource).toBeNull()})
 })

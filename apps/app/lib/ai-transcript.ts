@@ -6,8 +6,7 @@ import { extractSymbols, type Removal } from "./advice-guard"
  *
  * One row per answer, in `ai_transcripts` (supabase/ai_transcripts.sql),
  * keyed to the verified Supabase user when there is one and readable only
- * with the service_role key — the same arrangement as plaid_items and
- * snaptrade_users. Before this existed nothing the model said was kept
+ * with the service_role key — the same arrangement as plaid_items. Before this existed nothing the model said was kept
  * anywhere, so "what did FinnaCalc tell me about NVDA on the 12th" had no
  * answer for the reader and none for anyone asking on their behalf.
  *

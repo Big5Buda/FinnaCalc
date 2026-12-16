@@ -1,8 +1,5 @@
 import { NextRequest, NextResponse } from "next/server"
 import { createClient } from "@supabase/supabase-js"
-import { SnaptradeError } from "snaptrade-typescript-sdk"
-import { getSnapTrade, isSnapTradeConfigured } from "@/lib/snaptrade"
-import { deleteSession, loadAllSessions } from "@/lib/snaptrade-session"
 import { deleteAllItems, loadItems } from "@/lib/plaid-items"
 import { getPlaidClient, isPlaidConfigured } from "@/lib/plaid"
 import { deleteAllTranscripts } from "@/lib/ai-transcript"
@@ -42,6 +39,18 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ error: "Invalid or expired session." }, { status: 401 })
     }
 
+    // A legacy authorization must be retired before its owner can cascade away.
+    // Read only the owner's ID, never credentials. No vendor SDK or API calls.
+    try {
+        const { data, error } = await admin.from("snaptrade_users")
+            .select("user_id").eq("user_id", userData.user.id).limit(1)
+        if (error || !data || data.length) {
+            return NextResponse.json({ error: "Please contact support to check for a previous brokerage connection before deleting your account." }, { status: 503 })
+        }
+    } catch {
+        return NextResponse.json({ error: "Account connections could not be verified. Please try again." }, { status: 503 })
+    }
+
     const payload: unknown = await req.json().catch(() => ({}))
     const body = payload && typeof payload === "object" ? payload as { appleAuthorizationCode?: unknown } : {}
     const appleIdentities = userData.user.identities?.filter((identity) => identity.provider === "apple") ?? []
@@ -67,36 +76,6 @@ export async function POST(req: NextRequest) {
                 console.warn("[/api/account/delete] Apple revocation unavailable; manual revocation required.")
             }
         }
-    }
-
-    // Require SnapTrade to accept deletion before the credentials cascade
-    // away. Otherwise a failed request strands a live brokerage connection
-    // with no stored identity available for retry. Every stored session is
-    // revoked, including ones recorded under an inactive key, each with its
-    // own key. If any owning key is unavailable nothing is revoked and the
-    // account is retained (the guard trigger also refuses the cascade).
-    try {
-        const sessions = await loadAllSessions(userData.user.id)
-        if (sessions.length > 0 && !isSnapTradeConfigured) {
-            return NextResponse.json({ error: "Brokerage disconnection is temporarily unavailable. Your account has not been deleted. Please try again or contact support." }, { status: 503 })
-        }
-        const owned = sessions.map((session) => ({ session, st: getSnapTrade(session) }))
-        for (const { session, st } of owned) {
-            try {
-                await st.authentication.deleteSnapTradeUser({ userId: session.userId })
-            } catch (error) {
-                // A prior accepted vendor deletion followed by a database or
-                // bank failure must not prevent another deletion attempt.
-                if (!(error instanceof SnaptradeError) || error.status !== 404) throw error
-            }
-            // Record vendor acceptance now. If a later bank or account delete
-            // fails, retry must not submit this brokerage deletion again.
-            await deleteSession(userData.user.id, session)
-        }
-    } catch {
-        // SDK errors can include request credentials; keep logs non-sensitive.
-        console.error("[/api/account/delete] Brokerage disconnection failed; account retained for retry.")
-        return NextResponse.json({ error: "Couldn't disconnect your brokerage. Your account has not been deleted. Please try again or contact support." }, { status: 502 })
     }
 
     // Revoke live Plaid Items before their access tokens disappear. A failed

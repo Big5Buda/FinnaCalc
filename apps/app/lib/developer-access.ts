@@ -19,7 +19,7 @@ export function developerInvestingAccess(verifiedUserId: string | null): boolean
  * FinnaBot personal-context access for both domains (budget + portfolio)
  * without a purchase (FINNACALC_DEVELOPER_AI_USER_IDS). Purpose-specific: it
  * authorizes only including the user's OWN client-supplied snapshot in their
- * own FinnaBot prompt. It grants no paid tier, no Plaid/SnapTrade access, no
+ * own FinnaBot prompt. It grants no paid tier, no Plaid access, no
  * Budget Analysis and no model/token change, and it never overrides a domain
  * the client has locked (free preview stays restrictive).
  */

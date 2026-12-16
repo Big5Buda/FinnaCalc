@@ -104,7 +104,7 @@ export default function AccountPage() {
                     </span>
                     <p className="text-[15.5px] font-bold text-foreground">Save your progress</p>
                     <p className="text-[12.5px] leading-relaxed text-muted-foreground">
-                        Budgets, goals &amp; brokerage sync across devices with a free account.
+                        Sign in to manage your plan and bank connections.
                     </p>
                     <Link
                         href="/sign-in?next=/account"

@@ -13,7 +13,6 @@ export async function touchConnectionActivity(user: string, annualPolicyAcknowle
     if (error && !missingActivityMigration(error)) throw new Error("Connection activity unavailable")
     const now = new Date().toISOString()
     const results = await Promise.all([
-        activityAdmin().from("snaptrade_users").update({last_seen_at:now}).eq("user_id",user),
         activityAdmin().from("plaid_items").update({last_seen_at:now}).eq("user_id",user),
     ])
     if(results.some(r=>r.error && !missingActivityMigration(r.error) && r.error.code!=="42703")) throw new Error("Connection activity unavailable")

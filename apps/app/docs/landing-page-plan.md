@@ -15,7 +15,7 @@ The web page must mirror the actual app, not a guess. Source of truth: the iOS r
 |--------|----------------------------------------------|------------------------|
 | **Home / Calculators** | "Free, accurate financial calculators." | client-side; tax-engine core |
 | **Budgeting** | budget builder + AI budget advisor | `api/budget-advisor` |
-| **Investing** | "Live markets, your portfolio, and stock research in one place." (Discover / Portfolio / Screener, live quotes, view-only portfolio via SnapTrade, news) | `api/{snaptrade,screener,stock,candles,market-*,news,top-movers}` |
+| **Investing** | Manual portfolio, watchlist, company research and market data | `api/{screener,stock,candles,market-*,news,top-movers}` |
 | **Taxes** | "Answer simple questions and watch your refund update in real time. No forms, no jargon." | tax-engine + `api/efile` |
 | **Education** | financial education hub | `api/*` content |
 | **AI: Finnabot** | in-app chat assistant (blue FAB on every screen) | `api/chat` |
@@ -59,7 +59,7 @@ Calculators seen on Home: Emergency Fund, Break-Even Point, Startup Cost, Cash F
 ## 1. Strategic frame
 
 FinnaCalc is a **pre-launch iOS app**; the web repo now serves only marketing. The API backend
-(`app/api/**`, Supabase, SnapTrade, Plaid, tax-engine core) stays live for the app.
+(`app/api/**`, Supabase, Plaid, tax-engine core) stays live for the app.
 
 **#1 job of the page = waitlist / email capture, not an App Store download** — nothing to download yet
 (Lunch Money's pre-launch model: screenshots + email → "Show HN" → ~1,000 signups).
