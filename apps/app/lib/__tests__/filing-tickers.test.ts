@@ -36,6 +36,20 @@ describe("13F ticker resolution", () => {
         }
     })
 
+    it("uses a verified CUSIP to distinguish Alphabet share classes and keeps options unlinked", async () => {
+        vi.mocked(secJson).mockResolvedValue({ status: "ok", data: {
+            fields: ["cik", "name", "ticker", "exchange"],
+            data: [[1652044, "Alphabet Inc.", "GOOG", "Nasdaq"], [1652044, "Alphabet Inc.", "GOOGL", "Nasdaq"]],
+        }})
+        const a = { ...position("ALPHABET INC"), cusip: "02079K305", titleOfClass: "CAP STK CL A" }
+        const c = { ...a, cusip: "02079K107", titleOfClass: "CAP STK CL C" }
+        const tickers = await filingTickers([a, c])
+        expect(tickerForFilingPosition(a, tickers)).toBe("GOOGL")
+        expect(tickerForFilingPosition(c, tickers)).toBe("GOOG")
+        expect(tickerForFilingPosition({ ...a, ordinaryShares: false }, tickers)).toBeNull()
+        expect(tickerForFilingPosition({ ...a, cusip: "02079K999" }, tickers)).toBeNull()
+    })
+
     it("keeps the filing readable when listing data is unavailable", async () => {
         vi.mocked(secJson).mockResolvedValue({ status: "unavailable", reason: "unavailable" })
         expect(await filingTickers([position("APPLE INC")])).toEqual(new Map())
