@@ -4,12 +4,12 @@ import { SnaptradeError } from "snaptrade-typescript-sdk"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 const mocks = vi.hoisted(() => ({
-    getUser: vi.fn(), deleteUser: vi.fn(), revoke: vi.fn(), items: vi.fn(), transcripts: vi.fn(),
+    getUser: vi.fn(), getClaims: vi.fn(), deleteUser: vi.fn(), revoke: vi.fn(), items: vi.fn(), transcripts: vi.fn(),
     loadItems: vi.fn(), itemRemove: vi.fn(), plaidConfigured: vi.fn(),
     loadSession: vi.fn(), deleteSession: vi.fn(), deleteSnapTradeUser: vi.fn(), snaptradeConfigured: true,
 }))
 vi.mock("@supabase/supabase-js", () => ({ createClient: () => ({
-    auth: { getUser: mocks.getUser, admin: { deleteUser: mocks.deleteUser } },
+    auth: { getUser: mocks.getUser, getClaims: mocks.getClaims, admin: { deleteUser: mocks.deleteUser } },
 }) }))
 vi.mock("@/lib/snaptrade", () => ({
     get isSnapTradeConfigured() { return mocks.snaptradeConfigured },
@@ -72,6 +72,27 @@ beforeEach(() => {
 afterEach(() => { vi.unstubAllEnvs(); vi.restoreAllMocks() })
 
 describe("account deletion", () => {
+    it("refuses a provisional session without the authenticator step when TOTP is required", async () => {
+        vi.stubEnv("FINNACALC_REQUIRE_TOTP_MFA", "true")
+        mocks.getClaims.mockResolvedValue({ data: { claims: {
+            sub: "account-being-deleted", role: "authenticated", aal: "aal1", amr: [{ method: "password", timestamp: 1 }],
+        } }, error: null })
+        expect((await POST(request())).status).toBe(401)
+        expect(mocks.getClaims).toHaveBeenCalledWith("verified-session")
+        expect(mocks.deleteUser).not.toHaveBeenCalled()
+        expect(mocks.loadSession).not.toHaveBeenCalled()
+        expect(mocks.items).not.toHaveBeenCalled()
+        expect(mocks.revoke).not.toHaveBeenCalled()
+    })
+    it("deletes an admitted aal2 TOTP session when TOTP is required", async () => {
+        vi.stubEnv("FINNACALC_REQUIRE_TOTP_MFA", "true")
+        mocks.getClaims.mockResolvedValue({ data: { claims: {
+            sub: "account-being-deleted", role: "authenticated", aal: "aal2", session_id: "session-1", amr: [{ method: "password", timestamp: 1 }, { method: "totp", timestamp: 2 }],
+        } }, error: null })
+        const response = await POST(request())
+        expect(response.status).toBe(200)
+        expect(mocks.deleteUser).toHaveBeenCalledWith("account-being-deleted")
+    })
     it("rejects unsigned requests before deleting any data", async () => {
         expect((await POST(request({}, false))).status).toBe(401)
         expect(mocks.deleteUser).not.toHaveBeenCalled()

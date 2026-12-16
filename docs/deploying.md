@@ -182,6 +182,124 @@ required by [Apple TN3194](https://developer.apple.com/documentation/technotes/t
 Verify the configured flow with a disposable Apple-linked account before
 submission; unit tests cannot validate Apple Developer configuration.
 
+## Required authenticator-app sign-in (TOTP)
+
+Every FinnaCalc account on the website, existing and new, finishes sign-in
+with a six-digit code from an authenticator app. The second factor is a
+Supabase TOTP factor: the browser enrolls it, Supabase issues a challenge and
+verifies the code server-side, and only the resulting session — assurance level
+`aal2` with an `amr` entry `{ method: "totp", timestamp }` — counts as signed
+in. SMS is not offered anywhere on the website, and the server never accepts a
+phone factor as the second step.
+
+**Where it applies.** After email and password, after Apple or Google (the
+`/auth/callback` page), after an email-confirmation link, after a
+password-reset link (`/auth/reset` asks for the code before the new-password
+form), and on every restore of a stored session. A first factor alone leaves a
+*provisional* session: no signed-in UI, no `fc_session` hint cookie, no Bearer
+token on any API call, no account data. The only things it can do are finish
+the authenticator step or sign out. The rules live in `lib/mfa-claims.ts`
+(claim shape, shared with the server), `lib/totp-session.ts` (setup reuse and
+race fences) and `lib/auth-admission.ts` (the sign-out block).
+
+**Supabase project settings (owner action, not changed by this repo).**
+Authentication → Multi-Factor: TOTP enabled for both enroll and verify. Phone
+MFA disabled. No new browser environment variable is needed.
+
+### Server enforcement flag
+
+```
+FINNACALC_REQUIRE_TOTP_MFA=true   # app project, server-only; default unset = off
+```
+
+Every protected API route resolves its caller through `verifiedAppUser` /
+`verifiedAppUserId` in `lib/supabase-auth.ts`, and `/api/account/delete` now
+uses the same gate with its admin client. With the flag on, the same Bearer
+token must pass `getUser(token)` *and* `getClaims(token)`, and the verified
+claims must carry the same `sub` as the user, `role: "authenticated"`, a
+`session_id`, `aal: "aal2"` and an object `amr` entry with method exactly
+`totp` and a positive timestamp. Anything else answers as if signed out (401,
+or 204 for `/api/session/seen`). No header, query string or cookie can vouch
+for a second factor, and the token is only ever read from `Authorization`.
+Only the exact value `true` turns it on. The flag is read per request, but
+Vercel applies an environment change only on the next deployment.
+
+Unaffected by the flag, because they are public or carry their own
+authentication: market and research routes, `/api/waitlist`, `/api/feedback`,
+`/api/billing/webhook` (Stripe signature), `/api/snaptrade/webhook` (SnapTrade
+signature), `/api/apple/notifications` (Apple-signed payload) and the `/api/cron/*`
+routes (`CRON_SECRET`). The `www` `/api` proxy forwards `Authorization`
+unchanged, so installed apps calling `www` get the same answer.
+
+### Old app versions and the rollout order
+
+iOS builds that predate TOTP hold `aal1` tokens. With the flag **off** they
+keep working exactly as before. With it **on**, every protected endpoint treats
+them as signed out — brokerage, bank, billing, FinnaBot, account deletion —
+while public research keeps working. Hence the order:
+
+1. Turn on TOTP (enroll + verify) in the Supabase project; keep Phone MFA off.
+2. Deploy this app change with `FINNACALC_REQUIRE_TOTP_MFA` unset. The website
+   requires the authenticator step immediately; the API still accepts `aal1`
+   tokens, so installed iOS builds are untouched.
+3. Ship the iOS release that requires TOTP (separate repo), and let it reach
+   the share of installs the owner is comfortable with.
+4. Set `FINNACALC_REQUIRE_TOTP_MFA=true` on the app project and redeploy.
+5. Verify: an `aal1` token gets the signed-out answer from a protected route
+   such as `/api/billing/entitlement`, an `aal2` TOTP token gets the
+   signed-in one, and `/api/market-stats?symbols=SPY` still answers with no
+   token.
+
+Rollback is unsetting the flag and redeploying. The website keeps requiring
+the authenticator step either way.
+
+### Setup, abandoned setups and recovery
+
+- **Setup.** The QR code is the SVG Supabase returns, re-encoded and shown only
+  as an `<img>` (no remote QR service); the key sits behind a disclosure for
+  setting up on the same device, with an `otpauth://` link. Key, QR and code
+  live in component memory only — never stored, logged or sent to analytics.
+- **Abandoned setups.** The browser never unenrolls a factor. A pending factor
+  may be another device's setup in progress, and GoTrue expires unverified
+  factors itself. Within one page session a remount or retry reuses the same
+  pending factor; a new visit enrolls with a fresh name (`FinnaCalc web xxxxxx`)
+  because GoTrue requires unique names per account. Same behaviour as iOS.
+- **Several authenticators.** The step offers a chooser of verified TOTP
+  factors, oldest first.
+- **Unsupported factors.** An account whose only verified factor is not TOTP
+  (for example a retired SMS factor) cannot enroll at `aal1`; the step tells
+  the user to email support instead of failing.
+- **Lost authenticator.** The challenge screen points to
+  `help@finnacalc.com`. Support confirms the request comes from the account's
+  email address, then removes the verified factor with service-role access —
+  Supabase dashboard (Authentication → Users → the user → MFA factors) or
+  `auth.admin.mfa.deleteFactor` — and signs the user's sessions out. The user
+  sets up a new authenticator at the next sign-in. Nothing in the app removes a
+  verified factor.
+
+### Sessions and races
+
+`onAuthStateChange` only reads the session it is handed; listing factors,
+enrolling and verifying run outside it, fenced on the session's user and
+session id, so a sign-out, account switch or new sign-in drops an in-flight
+result. Supabase saves and announces a verified session before `mfa.verify`
+resolves, so sign-out raises a synchronous block first: until the SDK confirms
+its local session is gone (or the user starts a new sign-in), no session is
+admitted to the UI or the API client. If even local removal fails the block
+stays for the life of the page. Token refreshes of an admitted session keep it
+admitted; an expired token is not admitted until the SDK refreshes it.
+
+### Row-level security audit
+
+Every tracked table holding user data (`snaptrade_users`, `plaid_items`,
+`billing_entitlements`, `apple_subscription_entitlements`, `ai_transcripts`,
+`budget_report_*`, `snaptrade_order_review*`, `app_activity`,
+`connection_cleanup_*`, `waitlist`) has RLS enabled with **no** policies and no
+grants to `anon` or `authenticated`; the browser never queries tables directly.
+A provisional `aal1` token therefore reads nothing through PostgREST, and no
+migration was needed. Any future policy that exposes user rows to
+`authenticated` must also require `(auth.jwt() ->> 'aal') = 'aal2'`.
+
 ## Redirects off the root domain
 
 Every path that used to be served by `www` and now lives on the subdomain

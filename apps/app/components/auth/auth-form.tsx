@@ -8,6 +8,7 @@ import { cn } from "@/lib/utils"
 import { useAuth } from "@/components/providers/auth-provider"
 import { safeAuthReturn } from "@/lib/auth-return"
 import { setSessionHint } from "@/lib/session-hint"
+import { TotpStep } from "@/components/auth/totp-step"
 
 /**
  * The sign-in / sign-up card — the web port of Features/Auth/AuthView.swift
@@ -19,11 +20,16 @@ import { setSessionHint } from "@/lib/session-hint"
  * this is enforced here on sign-up only: an existing account created under the
  * old rule still signs in with the password it has, which is the whole point of
  * not enforcing it on the sign-in side.
+ *
+ * Every first factor here (password, a new account without email
+ * confirmation, Apple, Google) leaves a provisional session; while one exists
+ * the card shows the authenticator step instead, and only an admitted session
+ * leaves this page.
  */
 const MIN_NEW_PASSWORD = 10
 
 export function AuthForm({ mode }: { mode: "signIn" | "signUp" }) {
-    const { user, configured, signIn, signUp, signInWithApple, signInWithGoogle, resetPassword } = useAuth()
+    const { user, status, configured, signIn, signUp, signInWithApple, signInWithGoogle, resetPassword } = useAuth()
     const router = useRouter()
     /**
      * Where to go once authenticated. Read from the URL after mount rather than
@@ -71,15 +77,16 @@ export function AuthForm({ mode }: { mode: "signIn" | "signUp" }) {
         setInfo(null)
         setWorking(true)
         try {
+            // On success the session is provisional and the card switches to
+            // the authenticator step; the redirect happens once it admits.
             if (mode === "signIn") {
                 await signIn(email, password)
-                router.replace(next)
+                setPassword("")
             } else {
                 const { needsConfirmation } = await signUp(email, password, name)
+                setPassword("")
                 if (needsConfirmation) {
-                    setInfo("Check your email to confirm your account, then log in.")
-                } else {
-                    router.replace(next)
+                    setInfo("Check your email to confirm your account. You’ll set up an authenticator app when you first log in.")
                 }
             }
         } catch (err) {
@@ -116,6 +123,10 @@ export function AuthForm({ mode }: { mode: "signIn" | "signUp" }) {
             setError(err instanceof Error ? err.message : "Couldn't send the reset email.")
         }
         setWorking(false)
+    }
+
+    if (status === "mfa") {
+        return <TotpStep onAdmitted={() => router.replace(next)} />
     }
 
     return (

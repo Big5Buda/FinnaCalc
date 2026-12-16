@@ -1,16 +1,35 @@
 "use client"
 
-import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react"
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import type { Session, User } from "@supabase/supabase-js"
 import { getSupabase, isSupabaseConfigured } from "@/lib/supabase"
 import { AUTH_RETURN_KEY, safeAuthReturn } from "@/lib/auth-return"
 import { clearSessionHint, setSessionHint } from "@/lib/session-hint"
 import { revokeGoogleAIConsent, setAIConsentAccount } from "@/lib/ai-consent"
+import { sessionAssurance, sessionIdentity } from "@/lib/mfa-claims"
+import { admittedIdentity, beginFirstFactor, isCurrentAttempt } from "@/lib/auth-admission"
+import { TotpSession, type MfaApi, type TotpStepSetup } from "@/lib/totp-session"
+
+export { StaleAuthError, type TotpStepSetup } from "@/lib/totp-session"
 
 /**
  * Auth state for the site — the browser twin of the iOS app's
  * Core/Auth/AuthManager.swift: email+password, Sign in with Apple, Google, and
- * a password reset. Sessions persist in localStorage and refresh themselves.
+ * a password reset, each followed by a required authenticator-app (TOTP)
+ * step. Sessions persist in localStorage and refresh themselves.
+ *
+ * Every first factor leaves a *provisional* Supabase session (aal1). It is
+ * not "signed in": `user` stays null, the session-hint cookie stays cleared,
+ * no API call carries its token (lib/supabase.ts), and the only thing it can
+ * do is finish the authenticator step or sign out. `status` says which of the
+ * four states the browser is in.
+ *
+ * Supabase serialises its auth calls behind a lock that onAuthStateChange
+ * callbacks run inside, so the callback below only reads the session it is
+ * handed. Anything that calls Supabase (listing factors, enrolling,
+ * verifying) runs from the authenticator step, outside the callback, and is
+ * fenced on the session's identity: a sign-out, account switch or new sign-in
+ * while a request is in flight makes its result stale, and it is dropped.
  */
 
 export type AuthUser = {
@@ -20,10 +39,13 @@ export type AuthUser = {
     displayName: string
 }
 
+export type AuthStatus = "loading" | "signedOut" | "mfa" | "signedIn"
+
 type SignUpResult = { needsConfirmation: boolean }
 
 type AuthContextValue = {
     user: AuthUser | null
+    status: AuthStatus
     /** True until the initial session restore resolves. */
     loading: boolean
     /** Whether Supabase credentials are present at all. */
@@ -36,6 +58,10 @@ type AuthContextValue = {
     updatePassword: (password: string) => Promise<void>
     signOut: () => Promise<void>
     deleteAccount: () => Promise<{ requiresAppleRevocation: boolean }>
+    /** Authenticator step: what to show for the current provisional session. */
+    prepareTotp: () => Promise<TotpStepSetup>
+    /** Authenticator step: check a code against a factor and admit the session. */
+    verifyTotp: (factorId: string, code: string) => Promise<void>
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null)
@@ -54,70 +80,84 @@ function toAuthUser(user: User | null | undefined): AuthUser | null {
     }
 }
 
+type SessionInput = Pick<Session, "access_token" | "user"> | null | undefined
+
 export function AuthProvider({ children }: { children: ReactNode }) {
     const [user, setUser] = useState<AuthUser | null>(null)
-    const [loading, setLoading] = useState(isSupabaseConfigured)
+    const [status, setStatus] = useState<AuthStatus>(isSupabaseConfigured ? "loading" : "signedOut")
+
+    /** Authenticator-step state and race fences; see lib/totp-session.ts. */
+    const totpRef = useRef<TotpSession | null>(null)
+    if (!totpRef.current) totpRef.current = new TotpSession(() => getSupabase().auth.mfa as unknown as MfaApi)
+    const totp = totpRef.current
+
+    /**
+     * Synchronous on purpose: called from onAuthStateChange, which must not
+     * await Supabase. Sets the hint cookie the middleware gate reads before any
+     * caller navigates, but only for an admitted session.
+     */
+    const applySession = useCallback((session: SessionInput) => {
+        const { assurance } = totp.observe(session)
+        if (assurance === "verified" && session) {
+            const next = toAuthUser(session.user)
+            setAIConsentAccount(next?.id ?? null)
+            setUser(next)
+            // One bit for the marketing site's header — never the session
+            // itself; see lib/session-hint.ts.
+            setSessionHint()
+            setStatus("signedIn")
+            return
+        }
+        setUser(null)
+        if (assurance === "expired") {
+            // The SDK refreshes an expired token on its own and reports the
+            // result here; until then nothing signed-in renders.
+            setStatus("loading")
+            return
+        }
+        setAIConsentAccount(null)
+        clearSessionHint()
+        setStatus(assurance === "none" ? "signedOut" : "mfa")
+    }, [totp])
 
     useEffect(() => {
         if (!isSupabaseConfigured) return
         const supabase = getSupabase()
         let active = true
 
-        supabase.auth.getSession().then(({ data }: { data: { session: Session | null } }) => {
-            if (!active) return
-            const restored = toAuthUser(data.session?.user)
-            setAIConsentAccount(restored?.id ?? null)
-            setUser(restored)
-            // One bit for the marketing site's header — never the session
-            // itself; see lib/session-hint.ts.
-            if (restored) setSessionHint()
-            else clearSessionHint()
-            setLoading(false)
-        })
-
+        // INITIAL_SESSION delivers the restored session (after any URL code
+        // exchange and refresh), so there is no separate getSession() here to
+        // resolve late and overwrite a newer event.
         const { data: sub } = supabase.auth.onAuthStateChange((_event, session) => {
-            const next = toAuthUser(session?.user)
-            setAIConsentAccount(next?.id ?? null)
-            setUser(next)
-            if (next) setSessionHint()
-            else clearSessionHint()
-            setLoading(false)
+            // No Supabase calls in here: see the note at the top of the file.
+            if (active) applySession(session)
         })
 
         return () => {
             active = false
             sub.subscription.unsubscribe()
         }
-    }, [])
-
-    /**
-     * Sets the hint cookie the middleware gate reads, synchronously, before any
-     * caller navigates.
-     *
-     * The onAuthStateChange listener below also sets it, but it fires on a
-     * later tick — and the sign-in form redirects the moment signIn() resolves.
-     * That raced: the navigation hit the gate before the cookie existed, the
-     * gate bounced it straight back to /sign-in, and a correct password looked
-     * like a dead button. document.cookie is a synchronous write, so doing it
-     * here closes the window entirely.
-     */
-    const armSession = useCallback((session: Session | null | undefined) => {
-        if (session) setSessionHint()
-    }, [])
+    }, [applySession])
 
     const signIn = useCallback(
         async (email: string, password: string) => {
+            const attempt = beginFirstFactor()
             const { data, error } = await getSupabase().auth.signInWithPassword({
                 email: email.trim(),
                 password,
             })
+            // Signed out (or started over) while this was in flight: the SDK
+            // event decides, and a pending sign-out blocks it.
+            if (!isCurrentAttempt(attempt)) return
             if (error) throw new Error(error.message)
-            armSession(data.session)
+            // Provisional until the authenticator step; the form switches to it.
+            applySession(data.session)
         },
-        [armSession]
+        [applySession]
     )
 
     const signUp = useCallback(async (email: string, password: string, name: string): Promise<SignUpResult> => {
+        const attempt = beginFirstFactor()
         const { data, error } = await getSupabase().auth.signUp({
             email: email.trim(),
             password,
@@ -126,13 +166,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
                 emailRedirectTo: `${window.location.origin}/auth/callback`,
             },
         })
+        if (!isCurrentAttempt(attempt)) return { needsConfirmation: false }
         if (error) throw new Error(error.message)
         // No session back means Supabase is waiting on email confirmation.
-        armSession(data.session)
+        // A session that is back is provisional, and the form moves on to
+        // authenticator setup.
+        applySession(data.session)
         return { needsConfirmation: !data.session }
-    }, [armSession])
+    }, [applySession])
 
     const oauth = useCallback(async (provider: "apple" | "google") => {
+        beginFirstFactor()
         try { window.sessionStorage.setItem(AUTH_RETURN_KEY, safeAuthReturn(new URLSearchParams(window.location.search).get("next"))) } catch { /* A blocked session store falls back to Home after OAuth. */ }
         const { error } = await getSupabase().auth.signInWithOAuth({
             provider,
@@ -149,16 +193,50 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }, [])
 
     const updatePassword = useCallback(async (password: string) => {
+        // A recovery link alone is a first factor; the reset page asks for the
+        // authenticator code before it offers this.
+        const { data } = await getSupabase().auth.getSession()
+        if (sessionAssurance(data.session) !== "verified" || sessionIdentity(data.session) !== admittedIdentity() || !admittedIdentity()) {
+            throw new Error("Enter your authenticator code before choosing a new password.")
+        }
         const { error } = await getSupabase().auth.updateUser({ password })
         if (error) throw new Error(error.message)
     }, [])
 
-    const signOut = useCallback(async () => {
+    /**
+     * Local state goes first, so nothing signed-in survives a slow network.
+     * The admission block (lib/auth-admission.ts) goes up before the first
+     * await: a verification or sign-in that lands while this settles cannot
+     * re-admit anything, through the UI or the API client. It comes down only
+     * once the SDK reports its local session removed; if even the local
+     * removal fails, the block stays and the browser stays signed out.
+     */
+    const endSession = useCallback(async () => {
+        const token = totp.beginSignOut()
         revokeGoogleAIConsent()
-        await getSupabase().auth.signOut()
         clearSessionHint()
+        setAIConsentAccount(null)
         setUser(null)
-    }, [])
+        setStatus("signedOut")
+        const supabase = getSupabase()
+        let cleared = false
+        try {
+            const { error } = await supabase.auth.signOut()
+            cleared = !error
+            if (error) cleared = !(await supabase.auth.signOut({ scope: "local" })).error
+        } catch {
+            cleared = false
+        }
+        if (cleared) {
+            const { data } = await supabase.auth.getSession().catch(() => ({ data: { session: null } }))
+            cleared = !data.session
+        }
+        totp.settleSignOut(token, cleared)
+    }, [totp])
+
+    const signOut = useCallback(async () => {
+        await endSession()
+    }, [endSession])
 
     /**
      * Supabase can't delete its own user from the browser (that needs the
@@ -169,17 +247,24 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         const { apiPost } = await import("@/lib/api-client")
         const result = await apiPost<{ deleted: boolean; appleRevocation?: string }>("/api/account/delete")
         if (result.deleted !== true) throw new Error("The server did not confirm account deletion.")
-        revokeGoogleAIConsent()
-        await getSupabase().auth.signOut()
-        clearSessionHint()
-        setUser(null)
+        await endSession()
         return { requiresAppleRevocation: result.appleRevocation === "manual_required" }
-    }, [])
+    }, [endSession])
+
+    const prepareTotp = useCallback((): Promise<TotpStepSetup> => totp.prepare(), [totp])
+
+    const verifyTotp = useCallback(async (factorId: string, code: string) => {
+        const admitted = await totp.verify(factorId, code)
+        // Applied here as well as by the MFA_CHALLENGE_VERIFIED event, so the
+        // hint cookie exists before the caller navigates.
+        applySession(admitted as SessionInput)
+    }, [totp, applySession])
 
     const value = useMemo<AuthContextValue>(
         () => ({
             user,
-            loading,
+            status,
+            loading: status === "loading",
             configured: isSupabaseConfigured,
             signIn,
             signUp,
@@ -189,8 +274,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             updatePassword,
             signOut,
             deleteAccount,
+            prepareTotp,
+            verifyTotp,
         }),
-        [user, loading, signIn, signUp, oauth, resetPassword, updatePassword, signOut, deleteAccount]
+        [user, status, signIn, signUp, oauth, resetPassword, updatePassword, signOut, deleteAccount, prepareTotp, verifyTotp]
     )
 
     return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>

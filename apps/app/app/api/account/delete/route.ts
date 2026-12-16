@@ -7,6 +7,7 @@ import { deleteAllItems, loadItems } from "@/lib/plaid-items"
 import { getPlaidClient, isPlaidConfigured } from "@/lib/plaid"
 import { deleteAllTranscripts } from "@/lib/ai-transcript"
 import { AppleIdentityMismatchError, revokeAppleAuthorization } from "@/lib/apple-revocation"
+import { verifiedAppUser } from "@/lib/supabase-auth"
 
 export const runtime = "nodejs"
 
@@ -24,9 +25,7 @@ export async function POST(req: NextRequest) {
         )
     }
 
-    const authHeader = req.headers.get("authorization") ?? ""
-    const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : ""
-    if (!token) {
+    if (!(req.headers.get("authorization") ?? "").startsWith("Bearer ")) {
         return NextResponse.json({ error: "Not authenticated." }, { status: 401 })
     }
 
@@ -35,12 +34,16 @@ export async function POST(req: NextRequest) {
         auth: { autoRefreshToken: false, persistSession: false },
     })
 
-    // Verify the caller's token and resolve their user id. A revoked/expired
-    // token yields no user, so deletion requires a genuinely-signed-in caller.
-    const { data: userData, error: userErr } = await admin.auth.getUser(token)
-    if (userErr || !userData?.user) {
+    // Verify the caller's token through the same gate every protected route
+    // uses (lib/supabase-auth.ts), including the authenticator-app requirement
+    // when FINNACALC_REQUIRE_TOTP_MFA is on. A revoked/expired token or a
+    // provisional session yields no user, so deletion requires a genuinely
+    // signed-in caller.
+    const verifiedUser = await verifiedAppUser(req, admin)
+    if (!verifiedUser) {
         return NextResponse.json({ error: "Invalid or expired session." }, { status: 401 })
     }
+    const userData = { user: verifiedUser }
 
     const payload: unknown = await req.json().catch(() => ({}))
     const body = payload && typeof payload === "object" ? payload as { appleAuthorizationCode?: unknown } : {}
