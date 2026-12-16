@@ -124,6 +124,11 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ error: "Couldn't disconnect your banks. Your account has not been deleted. Please try again." }, { status: 502 })
     }
 
+    // Alpaca connections, OAuth attempts and the paper-order ledger cascade
+    // with the auth user (supabase/alpaca_connections.sql). They are not
+    // deleted ahead of time: Alpaca has no revocation endpoint to call first,
+    // and an early delete would disconnect a user whose deletion then failed.
+
     // Forget every AI answer recorded for this user. Same reasoning as the
     // Plaid rows: they cascade with the auth user, but deleting first means a
     // failed user deletion never leaves a person's conversations behind.
