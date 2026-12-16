@@ -67,8 +67,18 @@ export async function POST(req: Request) {
         const exchange = await client.itemPublicTokenExchange({ public_token: body.public_token })
         const accessToken = exchange.data.access_token
 
-        // Pull investment holdings + the securities that describe them.
-        const { data } = await client.investmentsHoldingsGet({ access_token: accessToken })
+        // Pull investment holdings + the securities that describe them. This
+        // route never stores the token, so the Item it created is removed at
+        // Plaid as soon as the read finishes, success or not: otherwise every
+        // import left a live, billable Item nobody could reach again.
+        let data: Awaited<ReturnType<typeof client.investmentsHoldingsGet>>["data"]
+        try {
+            ;({ data } = await client.investmentsHoldingsGet({ access_token: accessToken }))
+        } finally {
+            await client.itemRemove({ access_token: accessToken }).catch(() => {
+                console.error("[plaid] One-shot holdings Item could not be removed.")
+            })
+        }
         const { holdings, securities, accounts } = data
 
         const securityById = new Map(securities.map((s) => [s.security_id, s]))

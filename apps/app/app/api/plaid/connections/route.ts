@@ -1,9 +1,10 @@
 import { NextRequest, NextResponse } from "next/server"
 import { verifiedAppUserId } from "@/lib/supabase-auth"
-import { isPlaidConfigured } from "@/lib/plaid"
+import { activePlaidEnvironment, isPlaidConfigured } from "@/lib/plaid"
+import { plaidCapabilities } from "@/lib/plaid-surfaces"
 import { plaidFeatureError } from "@/lib/plaid-feature-access"
 import { bankConnectionAllowance, INCLUDED_BANK_CONNECTIONS, previewBankConnectionAllowance } from "@/lib/bank-allowance"
-import { loadItems } from "@/lib/plaid-items"
+import { loadItems, PlaidStoreUnavailableError } from "@/lib/plaid-items"
 
 /**
  * The banks this account has linked, and how many it may hold.
@@ -19,8 +20,13 @@ import { loadItems } from "@/lib/plaid-items"
  *
  * GET -> 200 {
  *   connections: [{ itemId, institution, linkedAt, includedInPlan }],
- *   allowance, included
+ *   allowance, included, developerPreview,
+ *   environment: "sandbox" | "production",
+ *   capabilities: { realtimeBalance: boolean, investments: boolean }
  * }
+ *
+ * `environment` and `capabilities` are additive. `capabilities` says which
+ * opt-in surfaces this deployment serves, without a Plaid call or a charge.
  */
 export const dynamic = "force-dynamic"
 
@@ -48,8 +54,13 @@ export async function GET(req: NextRequest) {
             allowance,
             included,
             developerPreview: preview !== undefined,
+            environment: activePlaidEnvironment(),
+            capabilities: plaidCapabilities(),
         }, { headers: { "Cache-Control": "private, no-store", Vary: "Authorization, X-FinnaCalc-Plan-Preview" } })
     } catch (err: any) {
+        if (err instanceof PlaidStoreUnavailableError) {
+            return NextResponse.json({ error: err.message, code: "plaid_unavailable" }, { status: 503 })
+        }
         return NextResponse.json({ error: err?.message || "Bank connections couldn't be read." }, { status: 500 })
     }
 }

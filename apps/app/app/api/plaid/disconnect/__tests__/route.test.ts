@@ -4,9 +4,13 @@ import type { NextRequest } from "next/server"
 const mocks = vi.hoisted(() => ({
     configured: vi.fn(), user: vi.fn(), load: vi.fn(), remove: vi.fn(), deleteOne: vi.fn(), deleteAll: vi.fn(),
 }))
-vi.mock("@/lib/plaid", () => ({ isPlaidConfigured: mocks.configured, getPlaidClient: () => ({ itemRemove: mocks.remove }) }))
+vi.mock("@/lib/plaid", async (original) => ({
+    ...await original<typeof import("@/lib/plaid")>(), isPlaidConfigured: mocks.configured, getPlaidClient: () => ({ itemRemove: mocks.remove }),
+}))
 vi.mock("@/lib/supabase-auth", () => ({ verifiedAppUserId: mocks.user }))
-vi.mock("@/lib/plaid-items", () => ({ loadItems: mocks.load, deleteItem: mocks.deleteOne, deleteAllItems: mocks.deleteAll }))
+vi.mock("@/lib/plaid-items", async (original) => ({
+    ...await original<typeof import("@/lib/plaid-items")>(), loadItems: mocks.load, deleteItem: mocks.deleteOne, deleteAllItems: mocks.deleteAll,
+}))
 import { POST } from "../route"
 
 const item = { itemId: "first-item", accessToken: "private-token", institution: "First bank" }

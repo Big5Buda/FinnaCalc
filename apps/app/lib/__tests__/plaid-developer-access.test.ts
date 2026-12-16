@@ -15,11 +15,12 @@ vi.mock("@/lib/billing-entitlements", async (original) => ({
 vi.mock("@/lib/plaid-items", async (original) => ({
     ...await original<typeof import("../plaid-items")>(), loadItems: mocks.items, saveItem: mocks.save,
 }))
-vi.mock("@/lib/plaid", () => ({
+vi.mock("@/lib/plaid", async (original) => ({
+    ...await original<typeof import("../plaid")>(),
     isPlaidConfigured: mocks.configured,
     getPlaidClient: () => ({
         linkTokenCreate: mocks.token, itemPublicTokenExchange: mocks.exchange,
-        investmentsHoldingsGet: mocks.holdings,
+        investmentsHoldingsGet: mocks.holdings, itemRemove: async () => ({}),
         transactionsGet: mocks.transactions,
     }),
 }))
@@ -72,7 +73,7 @@ describe("developer bank access", () => {
         expect(link.status).toBe(200)
         expect(mocks.token.mock.calls[0][0]).toMatchObject({ user: { client_user_id: owner } })
         expect((await transactions(post({ public_token: "fixture-token", userId: other }))).status).toBe(200)
-        expect(mocks.save).toHaveBeenCalledWith(owner, expect.objectContaining({ itemId: "fixture-item" }), 2)
+        expect(mocks.save).toHaveBeenCalledWith(owner, expect.objectContaining({ itemId: "fixture-item" }), 2, "transactions")
         expect(mocks.items.mock.calls.every(([user]) => user === owner)).toBe(true)
         expect((await holdings(post({ public_token: "fixture-token" }))).status).toBe(200)
         expect(await (await connections(get())).json()).toMatchObject({ allowance: 2, connections: [] })
@@ -138,7 +139,7 @@ describe("developer bank access", () => {
         const pending = await transactions(post({ public_token: "fixture-token" }, tier))
         expect(pending.status).toBe(409)
         expect(await pending.json()).toMatchObject({ code: "bank_transactions_pending" })
-        expect(mocks.save).toHaveBeenCalledWith(owner, expect.objectContaining({ itemId: "fixture-item" }), 5)
+        expect(mocks.save).toHaveBeenCalledWith(owner, expect.objectContaining({ itemId: "fixture-item" }), 5, "transactions")
         const listed = await (await connections(get(tier))).json()
         expect(listed).toMatchObject({ allowance: 5, included: 5, developerPreview: true })
         expect(listed.connections.every((item: { includedInPlan: boolean }) => item.includedInPlan)).toBe(true)

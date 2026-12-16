@@ -1,7 +1,7 @@
 import { plaidFeatureError } from "@/lib/plaid-feature-access"
 import { NextRequest, NextResponse } from "next/server"
-import { getPlaidClient, isPlaidConfigured } from "@/lib/plaid"
-import { BankConnectionLimitError, BankConnectionOwnershipError, loadItems, type PlaidItem } from "@/lib/plaid-items"
+import { activePlaidEnvironment, getPlaidClient, isPlaidConfigured, type PlaidEnvironment } from "@/lib/plaid"
+import { BankConnectionLimitError, BankConnectionOwnershipError, loadItems, PlaidStoreUnavailableError, type PlaidItem } from "@/lib/plaid-items"
 import { linkBankForUser } from "@/lib/plaid-bank-link"
 import { verifiedAppUserId } from "@/lib/supabase-auth"
 import { readTransactionPages } from "@/lib/plaid-transaction-pages"
@@ -49,6 +49,9 @@ export interface BankAccountBalance {
     available: number | null
     currency: string
     reportedCurrency: string | null
+    /** Plaid's balances.last_updated_datetime: when the institution last
+     * updated this cached balance. null when Plaid does not say. */
+    balanceLastUpdatedAt: string | null
 }
 
 async function readItem(item: PlaidItem, endDate: string, signal: AbortSignal) {
@@ -74,7 +77,7 @@ async function readItem(item: PlaidItem, endDate: string, signal: AbortSignal) {
 // Start writing only after all Item reads have completed or failed.
 function transactionResponse(
     transactions: BankTransaction[],
-    metadata: { accounts: BankAccountBalance[]; asOf: string; staleInstitutions?: string[]; pendingInstitutions?: string[] },
+    metadata: { accounts: BankAccountBalance[]; asOf: string; environment: PlaidEnvironment; staleInstitutions?: string[]; pendingInstitutions?: string[] },
 ) {
     function* chunks() {
         yield '{"transactions":['
@@ -146,9 +149,11 @@ export async function POST(req: NextRequest) {
             ? await linkBankForUser(appUserId, body.public_token, body.institution ?? null, req.headers)
             : undefined
 
+        // Additive: lets clients keep Sandbox and Production snapshots apart.
+        const environment = activePlaidEnvironment()!
         const items = await loadItems(appUserId)
         if (items.length === 0) {
-            return transactionResponse([], { accounts: [], asOf: new Date().toISOString() })
+            return transactionResponse([], { accounts: [], asOf: new Date().toISOString(), environment })
         }
 
         const asOf = new Date().toISOString()
@@ -219,6 +224,7 @@ export async function POST(req: NextRequest) {
                     available: a.balances?.available ?? null,
                     currency: a.balances?.iso_currency_code || "USD",
                     reportedCurrency: a.balances?.iso_currency_code ?? null,
+                    balanceLastUpdatedAt: a.balances?.last_updated_datetime ?? null,
                 })
             }
         }
@@ -235,7 +241,7 @@ export async function POST(req: NextRequest) {
                 ...warnings,
             }, { status: 502, headers: { "Cache-Control": "private, no-store" } })
         }
-        return transactionResponse(transactions, { accounts, asOf, ...warnings })
+        return transactionResponse(transactions, { accounts, asOf, environment, ...warnings })
     } catch (err: any) {
         if (err instanceof BankConnectionLimitError) {
             return NextResponse.json({
@@ -244,6 +250,9 @@ export async function POST(req: NextRequest) {
         }
         if (err instanceof BankConnectionOwnershipError) {
             return NextResponse.json({ error: err.message, code: "bank_owned_by_another_account" }, { status: 409 })
+        }
+        if (err instanceof PlaidStoreUnavailableError) {
+            return NextResponse.json({ error: err.message, code: "plaid_unavailable" }, { status: 503 })
         }
         const message =
             err?.response?.data?.error_message || err?.message || "Failed to load transactions."

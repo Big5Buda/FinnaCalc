@@ -5,8 +5,8 @@ import { loadEntitlement, entitlementIsActive } from "./billing-entitlements"
 import { developerAIAccess, developerInvestingAccess } from "./developer-access"
 import { inactivityPlan, type InactivityGrant } from "./connection-inactivity-policy"
 import { type CleanupIO, type CleanupTarget, type CleanupClaim } from "./annual-inactivity-runner"
-import { loadItems } from "./plaid-items"
-import { getPlaidClient, isPlaidConfigured } from "./plaid"
+import { loadAllItems, type PlaidItem } from "./plaid-items"
+import { getPlaidClient, isPlaidConfigured, isPlaidEnvironment, type PlaidEnvironment } from "./plaid"
 
 export async function verifiedInactivityPlan(user: string) {
     const developer = developerAIAccess(user) || developerInvestingAccess(user)
@@ -23,6 +23,15 @@ export async function verifiedInactivityPlan(user: string) {
     return inactivityPlan(grants, true, false)
 }
 const admin = () => activityAdmin()
+/**
+ * Items this deployment can revoke: every product, in any environment whose
+ * secret it holds. Others (another environment's Items without its secret,
+ * unknown legacy rows) are left to the deployment that owns them rather than
+ * counted as failures that would hold the user's cleanup open forever.
+ */
+async function removableItems(user: string): Promise<PlaidItem[]> {
+    return (await loadAllItems(user)).filter(item => isPlaidEnvironment(item.environment) && isPlaidConfigured(item.environment))
+}
 async function rpc<T>(name: string, args: Record<string, unknown>): Promise<T> {
     const {data,error} = await admin().rpc(name,args)
     if(error) throw new Error("Cleanup storage unavailable")
@@ -36,7 +45,7 @@ export const annualCleanupIO: CleanupIO = {
         return rows[0] ? {receipt:rows[0].receipt_id,token:rows[0].claim_token} : null
     },
     async targets(user) {
-        const banks = await loadItems(user)
+        const banks = await removableItems(user)
         const targets: CleanupTarget[] = banks.map(item=>({key:"bank:"+item.itemId,kind:"bank",identity:{itemId:item.itemId,institution:item.institution??"",tokenHash:createHash("sha256").update(item.accessToken).digest("hex")}}))
         return targets
     },
@@ -48,10 +57,10 @@ export const annualCleanupIO: CleanupIO = {
     },
     async removeVendor(user,t) {
         if(t.kind==="bank") {
-            if(!isPlaidConfigured()) throw new Error("Bank provider unavailable")
-            const item=(await loadItems(user)).find(x=>x.itemId===t.identity.itemId)
+            const item=(await loadAllItems(user)).find(x=>x.itemId===t.identity.itemId)
             if(!item || createHash("sha256").update(item.accessToken).digest("hex")!==t.identity.tokenHash) throw new Error("Connection changed") // do not claim a vendor removal
-            try {await getPlaidClient().itemRemove({access_token:item.accessToken})}
+            if(!isPlaidEnvironment(item.environment) || !isPlaidConfigured(item.environment)) throw new Error("Bank provider unavailable")
+            try {await getPlaidClient(item.environment as PlaidEnvironment).itemRemove({access_token:item.accessToken})}
             catch(e:any) {if(!["ITEM_NOT_FOUND","INVALID_ACCESS_TOKEN"].includes(e?.response?.data?.error_code)) throw new Error("Bank removal unavailable")}
         } else {
             throw new Error("Unsupported connection type")

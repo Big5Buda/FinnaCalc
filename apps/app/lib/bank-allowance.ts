@@ -36,3 +36,14 @@ export async function bankConnectionAllowance(userId: string, headers?: Headers)
         return INCLUDED_BANK_CONNECTIONS
     }
 }
+
+/**
+ * How many read-only Investments Items an account may hold, counted apart
+ * from bank logins. No add-on buys more yet; the developer Pro preview gets
+ * the same test headroom as banks.
+ */
+export const INCLUDED_INVESTMENT_CONNECTIONS = 2
+
+export function investmentConnectionAllowance(userId: string, headers?: Headers): number {
+    return developerPreviewTier(userId, headers) === "pro" ? DEVELOPER_TEST_BANK_CONNECTIONS : INCLUDED_INVESTMENT_CONNECTIONS
+}
