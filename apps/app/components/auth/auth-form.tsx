@@ -29,7 +29,7 @@ import { TotpStep } from "@/components/auth/totp-step"
 const MIN_NEW_PASSWORD = 10
 
 export function AuthForm({ mode }: { mode: "signIn" | "signUp" }) {
-    const { user, status, configured, signIn, signUp, signInWithApple, signInWithGoogle, resetPassword } = useAuth()
+    const { user, status, signingOut, configured, signIn, signUp, signInWithApple, signInWithGoogle, resetPassword } = useAuth()
     const router = useRouter()
     /**
      * Where to go once authenticated. Read from the URL after mount rather than
@@ -220,7 +220,7 @@ export function AuthForm({ mode }: { mode: "signIn" | "signUp" }) {
 
                 <button
                     type="submit"
-                    disabled={working || !canSubmit || !configured}
+                    disabled={working || signingOut || !canSubmit || !configured}
                     className="mt-1 inline-flex h-12 items-center justify-center gap-2 rounded-full bg-primary text-base font-semibold text-primary-foreground transition hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-40"
                 >
                     {working && <Loader2 className="h-4 w-4 animate-spin" />}
@@ -235,8 +235,8 @@ export function AuthForm({ mode }: { mode: "signIn" | "signUp" }) {
             </div>
 
             <div className="flex flex-col gap-2.5">
-                <OAuthButton label="Continue with Apple" onClick={() => onOAuth("apple")} disabled={working || !configured} />
-                <OAuthButton label="Continue with Google" onClick={() => onOAuth("google")} disabled={working || !configured} />
+                <OAuthButton label="Continue with Apple" onClick={() => onOAuth("apple")} disabled={working || signingOut || !configured} />
+                <OAuthButton label="Continue with Google" onClick={() => onOAuth("google")} disabled={working || signingOut || !configured} />
             </div>
 
             <p className="text-center text-sm text-muted-foreground">

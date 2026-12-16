@@ -109,11 +109,11 @@ export function TotpStep({ onAdmitted, onSignedOut, purpose = "signIn" }: {
                 </h2>
                 {unsupported && (
                     <p className="text-sm leading-relaxed text-muted-foreground">
-                        This account is set up with a second step FinnaCalc no longer accepts, such as text-message codes. Email{" "}
+                        This account is set up with a second step FinnaCalc no longer accepts, such as text-message codes. Contact{" "}
                         <a href={`mailto:${SUPPORT_EMAIL}`} className="font-medium text-foreground underline underline-offset-2">
                             {SUPPORT_EMAIL}
                         </a>{" "}
-                        from the address on your account and we’ll help you switch to an authenticator app.
+                        to switch to an authenticator app. We’ll never ask for your password or a code.
                     </p>
                 )}
                 {setup && !unsupported && (
@@ -249,11 +249,11 @@ export function TotpStep({ onAdmitted, onSignedOut, purpose = "signIn" }: {
 
             {setup?.kind === "challenge" && (
                 <p className="text-xs leading-relaxed text-muted-foreground">
-                    Lost access to your authenticator app? Email{" "}
+                    Lost access to your authenticator app? Contact{" "}
                     <a href={`mailto:${SUPPORT_EMAIL}`} className="font-medium text-foreground underline underline-offset-2">
                         {SUPPORT_EMAIL}
-                    </a>{" "}
-                    from the address on your account. An authenticator can’t be removed from this screen.
+                    </a>
+                    . For your security an authenticator can’t be removed from this screen or by email alone, and we’ll never ask for your password or a code.
                 </p>
             )}
 

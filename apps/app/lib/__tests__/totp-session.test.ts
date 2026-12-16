@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { StaleAuthError, TotpSession, totpErrorMessage, type MfaApi } from "../totp-session"
-import { admittedIdentity, beginFirstFactor, resetAdmissionForTests } from "../auth-admission"
+import { admittedIdentity, beginFirstFactor, isCurrentAttempt, resetAdmissionForTests, signOutPending } from "../auth-admission"
 
 const A = "aaaaaaaa-0000-0000-0000-000000000001"
 const B = "bbbbbbbb-0000-0000-0000-000000000002"
@@ -169,6 +169,45 @@ describe("admission across sign-out", () => {
         totp.settleSignOut(token, true)
         expect(totp.observe(null).assurance).toBe("none")
         expect(admittedIdentity()).toBe("")
+    })
+    it("refuses a new sign-in while the SDK sign-out is still pending, so a queued old verify cannot re-admit", () => {
+        totp.observe(session(A, "s1"))
+        const token = totp.beginSignOut()
+        expect(signOutPending()).toBe(true)
+        // The sign-in form remounts and the user submits again before the SDK settles.
+        expect(beginFirstFactor()).toBeNull()
+        // The older mfa.verify, queued ahead of the SDK sign-out, now saves and announces.
+        expect(totp.observe(session(A, "s1", true)).assurance).toBe("none")
+        expect(admittedIdentity()).toBe("")
+        // The queued sign-out removes the session and settles.
+        totp.observe(null)
+        totp.settleSignOut(token, true)
+        expect(signOutPending()).toBe(false)
+        const attempt = beginFirstFactor()
+        expect(attempt).not.toBeNull()
+        expect(isCurrentAttempt(attempt!)).toBe(true)
+    })
+    it("invalidates a first-factor attempt when a sign-out begins during it", () => {
+        const attempt = beginFirstFactor()!
+        totp.beginSignOut()
+        expect(isCurrentAttempt(attempt)).toBe(false)
+    })
+    it("ends the pending phase on a failed sign-out but keeps admission blocked until a new sign-in", () => {
+        totp.observe(session(A, "s1", true))
+        const token = totp.beginSignOut()
+        totp.settleSignOut(token, false)
+        expect(signOutPending()).toBe(false)
+        expect(totp.observe(session(A, "s1", true)).assurance).toBe("none")
+        expect(beginFirstFactor()).not.toBeNull()
+    })
+    it("withdraws API admission for an expired token and restores it only on a verified refresh", () => {
+        totp.observe(session(A, "s1", true))
+        expect(admittedIdentity()).toBe(`${A}:s1`)
+        const stale = { ...session(A, "s1", true), access_token: jwt({ sub: A, role: "authenticated", session_id: "s1", exp: 1, aal: "aal2", amr: [{ method: "totp", timestamp: 2 }] }) }
+        expect(totp.observe(stale).assurance).toBe("expired")
+        expect(admittedIdentity()).toBe("")
+        expect(totp.observe(session(A, "s1", true)).assurance).toBe("verified")
+        expect(admittedIdentity()).toBe(`${A}:s1`)
     })
     it("keeps the block when sign-out could not clear the SDK session", () => {
         totp.observe(session(A, "s1", true))

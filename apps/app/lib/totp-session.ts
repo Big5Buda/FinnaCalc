@@ -106,8 +106,12 @@ export class TotpSession {
             this.preparing = null
         }
         const assurance: SessionAssurance = identity ? raw : raw === "none" ? "none" : "provisional"
+        // An expired token is withdrawn too: the API client attaches nothing
+        // until the SDK's refresh reports a verified token for this identity
+        // (the refresh notifies before getSession() resolves, so a request
+        // that triggered the refresh sees the re-admission).
         if (assurance === "verified") admitSession(identity)
-        else if (assurance !== "expired") withdrawAdmission()
+        else withdrawAdmission()
         return { assurance, identity }
     }
 

@@ -239,13 +239,15 @@ them as signed out — brokerage, bank, billing, FinnaBot, account deletion —
 while public research keeps working. Hence the order:
 
 1. Turn on TOTP (enroll + verify) in the Supabase project; keep Phone MFA off.
-2. Deploy this app change with `FINNACALC_REQUIRE_TOTP_MFA` unset. The website
+2. Approve the lost-authenticator recovery policy (see below; it blocks
+   production until it exists).
+3. Deploy this app change with `FINNACALC_REQUIRE_TOTP_MFA` unset. The website
    requires the authenticator step immediately; the API still accepts `aal1`
    tokens, so installed iOS builds are untouched.
-3. Ship the iOS release that requires TOTP (separate repo), and let it reach
+4. Ship the iOS release that requires TOTP (separate repo), and let it reach
    the share of installs the owner is comfortable with.
-4. Set `FINNACALC_REQUIRE_TOTP_MFA=true` on the app project and redeploy.
-5. Verify: an `aal1` token gets the signed-out answer from a protected route
+5. Set `FINNACALC_REQUIRE_TOTP_MFA=true` on the app project and redeploy.
+6. Verify: an `aal1` token gets the signed-out answer from a protected route
    such as `/api/billing/entitlement`, an `aal2` TOTP token gets the
    signed-in one, and `/api/market-stats?symbols=SPY` still answers with no
    token.
@@ -269,12 +271,20 @@ the authenticator step either way.
 - **Unsupported factors.** An account whose only verified factor is not TOTP
   (for example a retired SMS factor) cannot enroll at `aal1`; the step tells
   the user to email support instead of failing.
-- **Lost authenticator.** The challenge screen points to
-  `help@finnacalc.com`. Support confirms the request comes from the account's
-  email address, then removes the verified factor with service-role access —
-  Supabase dashboard (Authentication → Users → the user → MFA factors) or
-  `auth.admin.mfa.deleteFactor` — and signs the user's sessions out. The user
-  sets up a new authenticator at the next sign-in. Nothing in the app removes a
+- **Lost authenticator — production rollout blocker.** The challenge screen
+  points to `help@finnacalc.com`, but no recovery procedure is approved yet,
+  and a request from the account's email address alone is **not** enough to
+  remove a factor: whoever controls that inbox can already get a first factor
+  through a password-reset link, so email plus factor removal would reduce the
+  account to one factor. Before the website requirement reaches production,
+  the owner must approve a recovery policy that proves ownership by something
+  separate from the email (for example an existing verified factor, or an
+  identity check the owner explicitly signs off). Under that policy only,
+  support removes the verified factor with service-role access — Supabase
+  dashboard (Authentication → Users → the user → MFA factors) or
+  `auth.admin.mfa.deleteFactor` — and signs the user's sessions out; the user
+  sets up a new authenticator at the next sign-in. Support never asks for a
+  password, a TOTP setup key or a current code. Nothing in the app removes a
   verified factor.
 
 ### Sessions and races
@@ -283,11 +293,27 @@ the authenticator step either way.
 enrolling and verifying run outside it, fenced on the session's user and
 session id, so a sign-out, account switch or new sign-in drops an in-flight
 result. Supabase saves and announces a verified session before `mfa.verify`
-resolves, so sign-out raises a synchronous block first: until the SDK confirms
-its local session is gone (or the user starts a new sign-in), no session is
-admitted to the UI or the API client. If even local removal fails the block
-stays for the life of the page. Token refreshes of an admitted session keep it
-admitted; an expired token is not admitted until the SDK refreshes it.
+resolves, so sign-out raises a synchronous block first, and no session is
+admitted to the UI or the API client while it is up. While the SDK sign-out is
+still pending, new sign-ins (password, sign-up, Apple, Google) are refused and
+the form's buttons are disabled: an older verification queued behind the SDK's
+lock could otherwise land before the sign-out removes it. When the sign-out
+settles the block comes down if the SDK confirmed its local session is gone; if
+even local removal failed, it stays until the user explicitly starts a new
+sign-in. Token refreshes of an admitted session keep it admitted. An expired
+token clears the hint cookie and the AI-consent account and withdraws API
+admission until the SDK reports a verified refresh for the same session (the
+refresh is announced before `getSession()` resolves, so the request that
+triggered it still gets its token).
+
+### Local verification (December 2026)
+
+Against a loopback GoTrue mock with synthetic accounts and codes, no
+production traffic: enrollment with the QR image and with the manual key,
+wrong-code retry, valid enrollment, and a returning user reaching Account all
+passed in the browser. A protected route answered 401 to an `aal1` token and
+200 to an `aal2` TOTP token with the flag on. A production-shaped `next build`
+passed. Nothing has been verified against the real Supabase project.
 
 ### Row-level security audit
 

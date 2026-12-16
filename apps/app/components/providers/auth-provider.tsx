@@ -7,7 +7,9 @@ import { AUTH_RETURN_KEY, safeAuthReturn } from "@/lib/auth-return"
 import { clearSessionHint, setSessionHint } from "@/lib/session-hint"
 import { revokeGoogleAIConsent, setAIConsentAccount } from "@/lib/ai-consent"
 import { sessionAssurance, sessionIdentity } from "@/lib/mfa-claims"
-import { admittedIdentity, beginFirstFactor, isCurrentAttempt } from "@/lib/auth-admission"
+import { admittedIdentity, beginFirstFactor, isCurrentAttempt, signOutPending } from "@/lib/auth-admission"
+
+const STILL_SIGNING_OUT = "Still signing you out. Try again in a moment."
 import { TotpSession, type MfaApi, type TotpStepSetup } from "@/lib/totp-session"
 
 export { StaleAuthError, type TotpStepSetup } from "@/lib/totp-session"
@@ -48,6 +50,8 @@ type AuthContextValue = {
     status: AuthStatus
     /** True until the initial session restore resolves. */
     loading: boolean
+    /** A sign-out is still settling; new sign-ins are refused until it does. */
+    signingOut: boolean
     /** Whether Supabase credentials are present at all. */
     configured: boolean
     signIn: (email: string, password: string) => Promise<void>
@@ -85,6 +89,7 @@ type SessionInput = Pick<Session, "access_token" | "user"> | null | undefined
 export function AuthProvider({ children }: { children: ReactNode }) {
     const [user, setUser] = useState<AuthUser | null>(null)
     const [status, setStatus] = useState<AuthStatus>(isSupabaseConfigured ? "loading" : "signedOut")
+    const [signingOut, setSigningOut] = useState(false)
 
     /** Authenticator-step state and race fences; see lib/totp-session.ts. */
     const totpRef = useRef<TotpSession | null>(null)
@@ -109,14 +114,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             return
         }
         setUser(null)
+        setAIConsentAccount(null)
+        clearSessionHint()
         if (assurance === "expired") {
             // The SDK refreshes an expired token on its own and reports the
-            // result here; until then nothing signed-in renders.
+            // result here; until then nothing signed-in renders, and the API
+            // client attaches nothing (lib/totp-session.ts withdrew admission).
             setStatus("loading")
             return
         }
-        setAIConsentAccount(null)
-        clearSessionHint()
         setStatus(assurance === "none" ? "signedOut" : "mfa")
     }, [totp])
 
@@ -142,6 +148,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const signIn = useCallback(
         async (email: string, password: string) => {
             const attempt = beginFirstFactor()
+            if (attempt === null) throw new Error(STILL_SIGNING_OUT)
             const { data, error } = await getSupabase().auth.signInWithPassword({
                 email: email.trim(),
                 password,
@@ -158,6 +165,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
     const signUp = useCallback(async (email: string, password: string, name: string): Promise<SignUpResult> => {
         const attempt = beginFirstFactor()
+        if (attempt === null) throw new Error(STILL_SIGNING_OUT)
         const { data, error } = await getSupabase().auth.signUp({
             email: email.trim(),
             password,
@@ -176,7 +184,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }, [applySession])
 
     const oauth = useCallback(async (provider: "apple" | "google") => {
-        beginFirstFactor()
+        if (beginFirstFactor() === null) throw new Error(STILL_SIGNING_OUT)
         try { window.sessionStorage.setItem(AUTH_RETURN_KEY, safeAuthReturn(new URLSearchParams(window.location.search).get("next"))) } catch { /* A blocked session store falls back to Home after OAuth. */ }
         const { error } = await getSupabase().auth.signInWithOAuth({
             provider,
@@ -213,6 +221,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
      */
     const endSession = useCallback(async () => {
         const token = totp.beginSignOut()
+        setSigningOut(true)
         revokeGoogleAIConsent()
         clearSessionHint()
         setAIConsentAccount(null)
@@ -232,6 +241,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             cleared = !data.session
         }
         totp.settleSignOut(token, cleared)
+        setSigningOut(signOutPending())
     }, [totp])
 
     const signOut = useCallback(async () => {
@@ -265,6 +275,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             user,
             status,
             loading: status === "loading",
+            signingOut,
             configured: isSupabaseConfigured,
             signIn,
             signUp,
@@ -277,7 +288,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             prepareTotp,
             verifyTotp,
         }),
-        [user, status, signIn, signUp, oauth, resetPassword, updatePassword, signOut, deleteAccount, prepareTotp, verifyTotp]
+        [user, status, signingOut, signIn, signUp, oauth, resetPassword, updatePassword, signOut, deleteAccount, prepareTotp, verifyTotp]
     )
 
     return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>
