@@ -113,6 +113,34 @@ the existing `plaid_items.sql` table setup. It atomically caps each account at
 two bank logins. Existing links can still refresh; adding a third requires
 disconnecting one first.
 
+## Stripe browser checkout (iOS and web)
+
+Plans are sold through Stripe Checkout. The iOS app opens Checkout and the
+customer portal in the default browser and reads the plan back from
+`GET /api/billing/account`; App Store plans linked by earlier builds keep
+working through the same read until they expire or are revoked. Nothing here
+is live until these are done, in this order:
+
+1. Run `apps/app/supabase/billing_customers.sql` after
+   `billing_entitlements.sql` (safe to re-run). Until it exists, checkout
+   answers 503 and the webhook answers 500 so Stripe retries.
+2. Set `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET` and the six
+   `STRIPE_PRICE_{PLUS,TRADER,PRO}_{MONTHLY,ANNUAL}` price ids. Prices must be
+   active, recurring, per-unit, one month or one year. `/api/billing/prices`
+   publishes only prices that meet that, and the app shows nothing else.
+3. Webhook endpoint `https://app.finnacalc.com/api/billing/webhook` with
+   `checkout.session.completed`, `customer.subscription.created`,
+   `customer.subscription.updated` and `customer.subscription.deleted`.
+4. Customer portal: allow cancellation and switching between the six prices
+   (plan changes happen there; checkout refuses while a subscription is live).
+5. Checkout and portal must stay on `checkout.stripe.com` and
+   `billing.stripe.com`: the app refuses any other host, so a Stripe custom
+   domain needs an app update first.
+
+Checkout refuses (409) an account with an active App Store plan, a live
+Stripe subscription, or another checkout starting at the same moment, and
+expires the account's other open Checkout Sessions before creating one.
+
 ## The paid extra bank login
 
 Nothing charges for one yet, and nothing here starts charging on its own. The
