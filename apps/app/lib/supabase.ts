@@ -1,4 +1,6 @@
 import { createClient, type SupabaseClient } from "@supabase/supabase-js"
+import { sessionAssurance, sessionIdentity } from "@/lib/mfa-claims"
+import { admittedIdentity } from "@/lib/auth-admission"
 
 /**
  * Browser-side Supabase client (singleton).
@@ -41,13 +43,24 @@ export function getSupabase(): SupabaseClient {
  * Authorization header for API routes that verify the signed-in user
  * (brokerage routes, among others). Empty when signed out or unconfigured — the
  * route then responds 401 and the UI shows its sign-in prompt.
+ *
+ * Also empty for a provisional session that has not finished the
+ * authenticator-app step, and for an expired token the SDK could not refresh:
+ * the browser never offers the server a token it would not itself treat as
+ * signed in. The token must also belong to the session AuthProvider admitted
+ * (lib/auth-admission.ts), so a session the SDK saved during sign-out, or one
+ * for an account the UI has not switched to, is never attached. The server enforces the same rule independently once
+ * FINNACALC_REQUIRE_TOTP_MFA is on (lib/supabase-auth.ts).
  */
 export async function supabaseAuthHeader(): Promise<Record<string, string>> {
     if (!isSupabaseConfigured) return {}
     try {
         const { data } = await getSupabase().auth.getSession()
-        const token = data.session?.access_token
-        return token ? { Authorization: `Bearer ${token}` } : {}
+        const session = data.session
+        if (!session || sessionAssurance(session) !== "verified") return {}
+        const identity = sessionIdentity(session)
+        if (!identity || identity !== admittedIdentity()) return {}
+        return { Authorization: `Bearer ${session.access_token}` }
     } catch {
         return {}
     }

@@ -8,6 +8,7 @@ import { cn } from "@/lib/utils"
 import { useAuth } from "@/components/providers/auth-provider"
 import { safeAuthReturn } from "@/lib/auth-return"
 import { setSessionHint } from "@/lib/session-hint"
+import { TotpStep } from "@/components/auth/totp-step"
 
 /**
  * The sign-in / sign-up card — the web port of Features/Auth/AuthView.swift
@@ -19,11 +20,16 @@ import { setSessionHint } from "@/lib/session-hint"
  * this is enforced here on sign-up only: an existing account created under the
  * old rule still signs in with the password it has, which is the whole point of
  * not enforcing it on the sign-in side.
+ *
+ * Every first factor here (password, a new account without email
+ * confirmation, Apple, Google) leaves a provisional session; while one exists
+ * the card shows the authenticator step instead, and only an admitted session
+ * leaves this page.
  */
 const MIN_NEW_PASSWORD = 10
 
 export function AuthForm({ mode }: { mode: "signIn" | "signUp" }) {
-    const { user, configured, signIn, signUp, signInWithApple, signInWithGoogle, resetPassword } = useAuth()
+    const { user, status, signingOut, configured, signIn, signUp, signInWithApple, signInWithGoogle, resetPassword } = useAuth()
     const router = useRouter()
     /**
      * Where to go once authenticated. Read from the URL after mount rather than
@@ -71,15 +77,16 @@ export function AuthForm({ mode }: { mode: "signIn" | "signUp" }) {
         setInfo(null)
         setWorking(true)
         try {
+            // On success the session is provisional and the card switches to
+            // the authenticator step; the redirect happens once it admits.
             if (mode === "signIn") {
                 await signIn(email, password)
-                router.replace(next)
+                setPassword("")
             } else {
                 const { needsConfirmation } = await signUp(email, password, name)
+                setPassword("")
                 if (needsConfirmation) {
-                    setInfo("Check your email to confirm your account, then log in.")
-                } else {
-                    router.replace(next)
+                    setInfo("Check your email to confirm your account. You’ll set up an authenticator app when you first log in.")
                 }
             }
         } catch (err) {
@@ -116,6 +123,10 @@ export function AuthForm({ mode }: { mode: "signIn" | "signUp" }) {
             setError(err instanceof Error ? err.message : "Couldn't send the reset email.")
         }
         setWorking(false)
+    }
+
+    if (status === "mfa") {
+        return <TotpStep onAdmitted={() => router.replace(next)} />
     }
 
     return (
@@ -209,7 +220,7 @@ export function AuthForm({ mode }: { mode: "signIn" | "signUp" }) {
 
                 <button
                     type="submit"
-                    disabled={working || !canSubmit || !configured}
+                    disabled={working || signingOut || !canSubmit || !configured}
                     className="mt-1 inline-flex h-12 items-center justify-center gap-2 rounded-full bg-primary text-base font-semibold text-primary-foreground transition hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-40"
                 >
                     {working && <Loader2 className="h-4 w-4 animate-spin" />}
@@ -224,8 +235,8 @@ export function AuthForm({ mode }: { mode: "signIn" | "signUp" }) {
             </div>
 
             <div className="flex flex-col gap-2.5">
-                <OAuthButton label="Continue with Apple" onClick={() => onOAuth("apple")} disabled={working || !configured} />
-                <OAuthButton label="Continue with Google" onClick={() => onOAuth("google")} disabled={working || !configured} />
+                <OAuthButton label="Continue with Apple" onClick={() => onOAuth("apple")} disabled={working || signingOut || !configured} />
+                <OAuthButton label="Continue with Google" onClick={() => onOAuth("google")} disabled={working || signingOut || !configured} />
             </div>
 
             <p className="text-center text-sm text-muted-foreground">

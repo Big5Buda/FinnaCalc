@@ -6,13 +6,16 @@ import { Loader2 } from "lucide-react"
 import { useAuth } from "@/components/providers/auth-provider"
 import { Button, Notice } from "@/components/ui/primitives"
 import { AuthSplit } from "@/components/auth/auth-split"
+import { TotpStep } from "@/components/auth/totp-step"
 
 /**
  * Where the password-reset email lands. Supabase signs the visitor in from the
- * link's token, so this only has to set the new password.
+ * link's token, but only provisionally: the email link is a first factor, so
+ * the authenticator step comes first and the new-password form appears only
+ * for an admitted session.
  */
 export default function ResetPasswordPage() {
-    const { updatePassword } = useAuth()
+    const { status, updatePassword } = useAuth()
     const router = useRouter()
     const [password, setPassword] = useState("")
     const [error, setError] = useState<string | null>(null)
@@ -31,6 +34,31 @@ export default function ResetPasswordPage() {
             setError(err instanceof Error ? err.message : "Couldn't update your password.")
         }
         setWorking(false)
+    }
+
+    if (status === "mfa") {
+        return (
+            <AuthSplit>
+                <TotpStep purpose="reset" onAdmitted={() => {}} onSignedOut={() => router.replace("/sign-in")} />
+            </AuthSplit>
+        )
+    }
+
+    if (status !== "signedIn" && !done) {
+        return (
+            <AuthSplit>
+                <div className="flex flex-col items-center gap-3 text-center">
+                    <p className="text-lg font-semibold text-foreground">
+                        {status === "loading" ? "Checking your reset link…" : "That reset link has expired"}
+                    </p>
+                    {status === "signedOut" && (
+                        <a href="/sign-in" className="text-sm font-semibold text-primary">
+                            Back to sign in
+                        </a>
+                    )}
+                </div>
+            </AuthSplit>
+        )
     }
 
     return (
