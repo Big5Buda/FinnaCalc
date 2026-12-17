@@ -37,6 +37,12 @@ deployment serving real traffic needs its own rather than the shared fallback in
 the affected sections say the filings couldn't be loaded — they no longer render
 empty, which used to look like the company files nothing.
 
+Alpaca Connect (paper trading, read-only live) needs `ALPACA_OAUTH_CLIENT_ID`,
+`ALPACA_OAUTH_CLIENT_SECRET`, `ALPACA_OAUTH_REDIRECT_URI` and
+`ALPACA_TOKEN_ENCRYPTION_KEY`, plus the `supabase/alpaca_connections.sql`
+migration; see `docs/alpaca-connect.md`. Without them every `/api/alpaca/*`
+route answers 503.
+
 **marketing**:
 
 ```
