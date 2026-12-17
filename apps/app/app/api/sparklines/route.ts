@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server"
 import { admittedEquities, productionMarket } from "@/lib/market-provider/production"
 import { marketError, marketSymbolsParameter } from "@/lib/market-provider/route-response"
-import { historyQuota, marketQuota, MarketUnavailable } from "@/lib/market-provider/acquisition"
+import { MarketUnavailable } from "@/lib/market-provider/acquisition"
 import { displayHistoryRetention } from "@/lib/market-provider/finazon"
 
 export const dynamic = "force-dynamic"
@@ -18,21 +18,15 @@ export async function GET(request: NextRequest) {
         const start = new Date(now - 40 * 86400_000)
         const market = productionMarket()
         const cached = await market.cachedHistory(admitted, "1Day", start, 40, "split")
-        const { rpm, total } = marketQuota("time_series")
-        // Older builds can read already-warm Watchlist history. Only Market
-        // Overview's funds can trigger a vendor acquisition on this route.
-        const count = selection.symbols.every(symbol => overviewFunds.has(symbol))
-            ? Math.min(historyQuota("supporting", rpm), total, overviewFunds.size) : 0
+        // Older builds still read already-warm Watchlist history here.
+        const refreshOverview = selection.symbols.every(symbol => overviewFunds.has(symbol))
         const cold = admitted.map((_, i) => i).filter(i => (cached[i]?.series.length ?? 0) < 2)
         const expired = admitted.map((_, i) => i).filter(i =>
             (cached[i]?.series.length ?? 0) >= 2 && cached[i]!.expiresAt <= now / 1000)
-        const candidates = [cold, expired].flatMap(group => {
-            const offset = Math.floor(now / 60_000) * count % group.length
-            return [...group.slice(offset), ...group.slice(0, offset)]
-        }).slice(0, count)
+        const candidates = refreshOverview ? [...cold, ...expired] : []
         await Promise.all(candidates.map(async i => {
             try {
-                const updated = await market.history(admitted[i], "1Day", start, 40, "split", "supporting")
+                const updated = await market.history(admitted[i], "1Day", start, 40, "split")
                 if (updated.series.length >= 2) cached[i] = updated
             } catch (error) {
                 if (!(error instanceof MarketUnavailable)) throw error

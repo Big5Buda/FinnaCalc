@@ -17,7 +17,6 @@ import { GET as stock } from "../../app/api/stock/route"
 import { GET as movers } from "../../app/api/top-movers/route"
 import { GET as warm } from "../../app/api/cron/warm-market/route"
 import { displayHistoryRetention, displayPriceRetention, minuteObservation } from "../market-provider/finazon"
-import { marketQuota } from "../market-provider/acquisition"
 import { SECTOR_UNIVERSE } from "../investing/catalog"
 
 const now = Date.parse("2026-11-17T14:40:00Z")
@@ -58,8 +57,6 @@ const sends: URL[] = []
 let denyDatabase = false
 const limited = new Set<string>()
 const timeouts = new Set<string>()
-let enforceRollingBudget = false
-const claims: number[] = []
 let secIssuerFixture = false
 function request(path: string, headers: Record<string, string> = {}) {
     return new NextRequest("https://app.fixture.test" + path, { headers })
@@ -91,12 +88,6 @@ beforeAll(() => {
             if (action === "market_acquire") {
                 const value = cache.get(data.p_key) as { expiresAt: number } | undefined
                 const fresh = value && value.expiresAt > Date.now() / 1000
-                if (!fresh && enforceRollingBudget && data.p_endpoint === "time_series") {
-                    if (claims.filter(time => time > Date.now() - 60_000).length >= data.p_limit) {
-                        return Response.json({ status: value ? "stale" : "limited", value })
-                    }
-                    claims.push(Date.now())
-                }
                 return Response.json(fresh ? { status: "hit", value }
                     : limited.has(data.p_endpoint) ? { status: value ? "stale" : "limited", value }
                     : { status: "claimed", value })
@@ -202,36 +193,28 @@ describe("production market route composition", () => {
         expect(sends.splice(before)).toHaveLength(1)
     })
 
-    test("coalesces simultaneous cold day and week charts while low-priority requests leave capacity", async () => {
+    test("coalesces simultaneous cold day and week charts while all four overview funds load", async () => {
         const saved = new Map(cache)
         const before = sends.length
         cache.clear()
-        claims.length = 0
-        enforceRollingBudget = true
         try {
             const [overview, day, week] = await Promise.all([
                 sparklines(request("/api/sparklines?symbols=SPY,QQQ,IWM,DIA")),
                 history(request("/api/history-batch?range=1D&symbols=AMZN")),
                 history(request("/api/history-batch?range=1W&symbols=AMZN")),
             ]).then(rows => Promise.all(rows.map(row => row.json())))
-            expect(Object.keys(overview.sparklines).length).toBeGreaterThan(0)
-            expect(Object.keys(overview.sparklines).length).toBeLessThanOrEqual(2)
+            expect(Object.keys(overview.sparklines)).toHaveLength(4)
             expect(day.results.AMZN).toMatchObject({
                 session: "2026-11-16", currentSession: { session: "2026-11-17", points: [{ c: 101 }, { c: 105 }] },
             })
             expect(week.results.AMZN.points).toMatchObject([{ c: 100 }, { c: 105 }])
             const chartReqs = sends.slice(before).filter(url => url.searchParams.get("ticker") === "AMZN")
             expect(chartReqs.map(url => url.searchParams.get("interval"))).toEqual(["5m"])
-            expect(claims.length).toBeLessThanOrEqual(3)
             const display = await (await stats(request("/api/market-stats?symbols=AMZN&schemaVersion=1&displayPrices=1"))).json()
             expect(display.metadataBySymbol.AMZN).toMatchObject({ source: "Finazon chart-close", price: 105, changePct: 5 })
             const strict = await (await stats(request("/api/market-stats?symbols=AMZN&schemaVersion=1"))).json()
             expect(strict.metadataBySymbol.AMZN?.source).not.toBe("Finazon chart-close")
-            vi.setSystemTime(now + 62_000)
-            const next = await (await sparklines(request("/api/sparklines?symbols=SPY,QQQ,IWM,DIA"))).json()
-            expect(Object.keys(next.sparklines).length).toBeGreaterThan(Object.keys(overview.sparklines).length)
         } finally {
-            enforceRollingBudget = false
             vi.setSystemTime(now)
             cache.clear()
             for (const [key, value] of saved) cache.set(key, value)
@@ -464,12 +447,21 @@ describe("production market route composition", () => {
         }
     })
 
-    test("keeps default quotas, clamps explicit opt-ins and retains a separate global limit", () => {
-        expect(marketQuota("price", {})).toEqual({ rpm: 8, total: 24 })
-        expect(marketQuota("time_series", {})).toEqual({ rpm: 4, total: 24 })
-        expect(marketQuota("price", { FINAZON_RPM_PRICE: "50" })).toEqual({ rpm: 50, total: 24 })
-        expect(marketQuota("time_series", { FINAZON_RPM_TIME_SERIES: "200", FINAZON_RPM_TOTAL: "87" })).toEqual({ rpm: 20, total: 87 })
-        expect(marketQuota("price", { FINAZON_RPM_PRICE: "999", FINAZON_RPM_TOTAL: "100" })).toEqual({ rpm: 50, total: 87 })
-        expect(marketQuota("price", { FINAZON_RPM_PRICE: "0", FINAZON_RPM_TOTAL: "-1" })).toEqual({ rpm: 0, total: 24 })
+    test("prices all 15 cold category members on the first response when Finazon has capacity", async () => {
+        const saved = new Map(cache)
+        const before = sends.length
+        const symbols = SECTOR_UNIVERSE[0].stocks.slice(0, 15).map(row => row.symbol)
+        expect(symbols).toHaveLength(15)
+        cache.clear()
+        try {
+            const response = await stats(request(`/api/market-stats?schemaVersion=1&displayPrices=1&symbols=${symbols.join(",")}`))
+            expect(response.status).toBe(200)
+            expect((await response.json()).stats.map((row: { symbol: string }) => row.symbol)).toEqual(symbols)
+            expect(sends.slice(before).filter(url => url.pathname.endsWith("/price"))).toHaveLength(15)
+        } finally {
+            cache.clear()
+            for (const [key, value] of saved) cache.set(key, value)
+            sends.splice(before)
+        }
     })
 })

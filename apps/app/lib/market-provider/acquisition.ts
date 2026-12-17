@@ -1,10 +1,7 @@
 import { createHash, randomUUID } from "node:crypto"
 import { createClient } from "@supabase/supabase-js"
 
-const defaults = { price: 8, ticker_snapshot: 1, time_series: 4, tickers: 16 } as const
-const ceilings = { price: 50, ticker_snapshot: 1, time_series: 20, tickers: 16 } as const
-const totalCeiling = Object.values(ceilings).reduce<number>((sum, value) => sum + value, 0)
-export type Endpoint = keyof typeof ceilings
+export type Endpoint = "price" | "ticker_snapshot" | "time_series" | "tickers"
 export type Acquired = { data: unknown; fetchedAt?: number; expiresAt?: number; retryAt?: number }
 type Value = Acquired
 type Claim = { status: string; value?: Value | null; retryAt?: number }
@@ -22,19 +19,12 @@ function integer(value: string | undefined, fallback: number, maximum: number): 
     return Math.min(maximum, Number(value))
 }
 
-export function marketQuota(endpoint: Endpoint, env: Readonly<Record<string, string | undefined>> = process.env) {
-    return {
-        rpm: integer(env["FINAZON_RPM_" + endpoint.toUpperCase()], defaults[endpoint], ceilings[endpoint]),
-        total: integer(env.FINAZON_RPM_TOTAL, 24, totalCeiling),
+// Bound simultaneous network work per response without rationing calls per minute.
+export async function forMarketBatch<T>(items: T[], read: (item: T) => Promise<void>) {
+    const concurrency = 16
+    for (let offset = 0; offset < items.length; offset += concurrency) {
+        await Promise.all(items.slice(offset, offset + concurrency).map(read))
     }
-}
-
-export type HistoryDemand = "interactive" | "analysis" | "supporting"
-const demandRank = { interactive: 2, analysis: 1, supporting: 0 } as const
-
-export function historyQuota(demand: HistoryDemand, rpm: number): number {
-    if (demand === "interactive" || rpm === 0) return rpm
-    return Math.max(1, rpm - (demand === "supporting" ? 2 : 1))
 }
 
 export function marketDatabase(): RPC | null {
@@ -50,7 +40,7 @@ export function marketDatabase(): RPC | null {
 }
 
 export class MarketAcquisition {
-    private readonly pending = new Map<string, { task: Promise<Value>; demand: HistoryDemand }>()
+    private readonly pending = new Map<string, Promise<Value>>()
 
     constructor(private readonly rpc: RPC | null = marketDatabase(), private readonly env: Readonly<Record<string, string | undefined>> = process.env) {}
 
@@ -73,45 +63,32 @@ export class MarketAcquisition {
         return (await this.getAcquired(endpoint, params, freshSeconds, load)).data
     }
 
-    async getAcquired(endpoint: Endpoint, params: URLSearchParams, freshSeconds: number, load: () => Promise<Load>,
-        demand: HistoryDemand = "interactive"): Promise<Acquired> {
+    async getAcquired(endpoint: Endpoint, params: URLSearchParams, freshSeconds: number, load: () => Promise<Load>): Promise<Acquired> {
         const key = this.key(endpoint, params)
         const pending = this.pending.get(key)
-        if (pending) {
-            try { return await pending.task }
-            catch (error) {
-                if (endpoint !== "time_series" || demandRank[demand] <= demandRank[pending.demand]
-                    || !(error instanceof MarketUnavailable) || error.reason !== "capacity" || error.cooldown > 0) throw error
-                return this.getAcquired(endpoint, params, freshSeconds, load, demand)
-            }
-        }
-        if (this.pending.size >= 32) throw new MarketUnavailable("capacity")
-        const task = this.acquire(endpoint, key, freshSeconds, load, demand)
-        const entry = { task, demand }
-        this.pending.set(key, entry)
+        if (pending) return pending
+        const task = this.acquire(endpoint, key, freshSeconds, load)
+        this.pending.set(key, task)
         try { return await task }
-        finally { if (this.pending.get(key) === entry) this.pending.delete(key) }
+        finally { if (this.pending.get(key) === task) this.pending.delete(key) }
     }
 
-    private async acquire(endpoint: Endpoint, key: string, fresh: number, load: () => Promise<Load>, demand: HistoryDemand) {
+    private async acquire(endpoint: Endpoint, key: string, fresh: number, load: () => Promise<Load>) {
         const rpc = this.rpc
         if (!rpc) throw new MarketUnavailable("configuration")
         const maxRetention = integer(this.env.FINAZON_CACHE_RETENTION_SECONDS, 129600, 172800)
-        const { rpm, total } = marketQuota(endpoint, this.env)
-        if (rpm === 0 || total === 0) throw new MarketUnavailable("configuration")
         const base = { p_endpoint: endpoint, p_key: key, p_lease: randomUUID() }
-        const limit = endpoint === "time_series" ? historyQuota(demand, rpm) : rpm
-        const args = { ...base, p_limit: limit, p_total_limit: total }
-        const request = { ...args, p_priority: endpoint === "time_series" ? demandRank[demand] : 2 }
+        // The argument remains in the SQL signature for rolling deployments.
+        const request = { ...base, p_limit: null }
         let claim = await rpc("market_acquire", request) as Claim
         for (const delay of [250, 500, 1000]) {
             if (claim.status !== "busy") break
             await new Promise(resolve => setTimeout(resolve, delay))
             claim = await rpc("market_acquire", request) as Claim
         }
-        const cooldown = typeof claim.retryAt === "number" ? Math.max(1, Math.min(900, Math.ceil(claim.retryAt - Date.now() / 1000))) : 0
         if ((claim.status === "hit" || claim.status === "stale") && claim.value) return { ...claim.value, retryAt: claim.retryAt }
-        if (claim.status !== "claimed") throw new MarketUnavailable("capacity", 0, cooldown ? Date.now() / 1000 + cooldown : undefined)
+        if (claim.status === "denied") throw new MarketUnavailable("configuration")
+        if (claim.status !== "claimed") throw new MarketUnavailable("capacity", 0, claim.retryAt)
         let loaded: Load
         try { loaded = await load() }
         catch (error) {

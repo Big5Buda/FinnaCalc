@@ -11,7 +11,7 @@ const bar = (date: string, c: number, h = c + 1, l = c - 1) =>
 function fixture(rows: (params: URLSearchParams) => ReturnType<typeof bar>[]) {
     const cache = new Map<string, Acquired>()
     const calls: URLSearchParams[] = []
-    const budgets: number[] = []
+    const budgets: unknown[] = []
     const env = { FINAZON_API_KEY: "fixture" }
     const rpc = async (name: string, args: Record<string, unknown>) => {
         const key = String(args.p_key)
@@ -19,7 +19,7 @@ function fixture(rows: (params: URLSearchParams) => ReturnType<typeof bar>[]) {
             return Object.fromEntries((args.p_keys as string[]).map(key => [key, cache.get(key)]))
         }
         if (name === "market_acquire") {
-            budgets.push(Number(args.p_limit))
+            budgets.push(args.p_limit)
             return cache.has(key) ? { status: "hit", value: cache.get(key) } : { status: "claimed" }
         }
         if (name === "market_finish" && args.p_value) cache.set(key, args.p_value as Acquired)
@@ -58,7 +58,7 @@ describe("long Finazon charts", () => {
         expect(setup.calls[1].has("start_at")).toBe(false)
         expect(setup.calls[1].get("page_size")).toBe("1000")
         expect(setup.calls.every(p => p.get("adjust") === "splits")).toBe(true)
-        expect(setup.budgets.every(limit => limit === 4)).toBe(true)
+        expect(setup.budgets.every(limit => limit === null)).toBe(true)
         const request = candleRequest(new URLSearchParams("range=ALL&interval=5min"), now)
         expect(request.timeframe).toBe("1Month")
         const cached = await setup.market.cachedHistory(["SPY"], request.timeframe, request.start, request.rows, request.adjustment)

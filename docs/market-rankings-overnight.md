@@ -44,13 +44,10 @@ Nothing here runs until an operator turns it on. Every gate ships off.
   measured zero-volume target. Transport errors, malformed or duplicated
   session rows, and a day-over-day ratio beyond 10× stay pending with back-off
   and block publication.
-- **Quota.** `time_series` calls go through `market_acquire` as `supporting`
-  demand: at most `FINAZON_RPM_TIME_SERIES − 2` per minute (2/min at the
-  default 4), the same single counter Stock Detail uses, with the shared
-  `finazon-total` limit, waiter queue, `retryAt` and provider cooldowns. A
-  credit freeing within 5 s is waited for once; otherwise the tick releases its
-  leases and the next minute resumes the same symbols in cohort order. 750
-  cold symbols need about 6¼ hours at 2/min.
+- **Provider limits.** The daily worker and Stock Detail share the cached
+  Finazon time-series requests and the cooldown signaled by Finazon. A retry
+  due within 5 s can be waited for once. Otherwise the tick releases its
+  leases and the next tick resumes pending symbols.
 - **Durability.** Per-symbol progress lives in `market_ranking_item` with a
   90 s lease (`for update skip locked`); overlapping ticks never fetch the
   same symbol twice. Publication is one transaction that refuses a run past

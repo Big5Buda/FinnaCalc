@@ -1,5 +1,4 @@
-import { createHash } from "node:crypto"
-import { marketQuota, MarketUnavailable } from "./market-provider/acquisition"
+import { forMarketBatch, MarketUnavailable } from "./market-provider/acquisition"
 import { admittedEquities, displayChartReading, isCryptoSymbol, productionMarket, quoteReadings, readingIsCurrent } from "./market-provider/production"
 import type { QuoteReading } from "./market-provider/finazon"
 import type { MarketListing } from "./market-provider/contracts"
@@ -77,20 +76,8 @@ export async function fetchDisplayQuotes(symbols: string[]) {
     const now = Date.now() / 1000
     const cold = missing.filter(symbol => !prices.has(symbol)).sort()
     const expired = missing.filter(symbol => (prices.get(symbol)?.expiresAt ?? Infinity) <= now).sort()
-    // Give new symbols priority and rotate through a stable request instead of
-    // trying the same alphabetical prefix when the provider is at capacity.
-    const { rpm, total } = marketQuota("price")
-    const foreground = Math.min(rpm, total, 24)
-    const candidates = [cold, expired].flatMap(keys => {
-        if (!keys.length) return []
-        const hash = createHash("sha256").update(keys.join(",")).digest().readUInt32BE(0)
-        const start = (Math.floor(now / 60) * foreground + hash) % keys.length
-        return [...keys.slice(start), ...keys.slice(0, start)]
-    })
-    // The database arbitrates the rolling budget across sessions. Leave a
-    // per-request ceiling below the acquisition layer’s in-flight limit.
     const retryBySymbol = new Map<string, number>()
-    await Promise.all(candidates.slice(0, foreground).map(async symbol => {
+    await forMarketBatch([...cold, ...expired], async symbol => {
         try {
             const reading = await market.displayPrice(symbol)
             if (reading && reading.fetchedAt >= (prices.get(symbol)?.fetchedAt ?? 0)) prices.set(symbol, reading)
@@ -99,7 +86,7 @@ export async function fetchDisplayQuotes(symbols: string[]) {
             if (!(error instanceof MarketUnavailable) || error.reason === "configuration") throw error
             if (error.retryAt || error.cooldown > 0) retryBySymbol.set(symbol, error.retryAt ?? Date.now() / 1000 + error.cooldown)
         }
-    }))
+    })
     const retryAt = Math.min(...retryBySymbol.values())
     return { quotes, admitted, prices, listings, knownNames, retryAt: Number.isFinite(retryAt) ? retryAt : undefined }
 }

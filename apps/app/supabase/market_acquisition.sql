@@ -18,19 +18,6 @@ alter table public.market_endpoint_budget enable row level security;
 alter table public.market_acquisition_cache enable row level security;
 revoke all on public.market_endpoint_budget, public.market_acquisition_cache from public, anon, authenticated;
 
--- Anonymous market demand only. Keys are the same public request hashes
--- used by the acquisition cache; no user ID or broker scope enters the queue.
-create table if not exists public.market_acquisition_waiter (
-    endpoint text not null references public.market_endpoint_budget(endpoint),
-    cache_key text not null,
-    priority integer not null,
-    queued_at timestamptz not null,
-    seen_at timestamptz not null,
-    primary key (endpoint, cache_key)
-);
-alter table public.market_acquisition_waiter enable row level security;
-revoke all on public.market_acquisition_waiter from public, anon, authenticated;
-
 -- Optional arguments preserve the older named RPC requests after upgrade.
 drop function if exists public.market_acquire(text,text,uuid,integer);
 drop function if exists public.market_acquire(text,text,uuid,integer,integer);
@@ -38,25 +25,15 @@ create or replace function public.market_acquire(p_endpoint text, p_key text, p_
     p_limit integer, p_total_limit integer default 24, p_priority integer default 2)
 returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
 declare
-    ceiling integer;
     stamp timestamptz;
     budget public.market_endpoint_budget;
-    total public.market_endpoint_budget;
     cached public.market_acquisition_cache;
     retry_at timestamptz;
-    demand_priority integer;
-    waiting public.market_acquisition_waiter;
-    remaining integer;
-    ahead integer;
 begin
-    ceiling := case p_endpoint when 'price' then 50 when 'ticker_snapshot' then 1
-        when 'time_series' then 20 when 'tickers' then 16 else 0 end;
-    if ceiling = 0 or p_limit is null or p_limit < 1 or p_limit > ceiling
-       or p_total_limit is null or p_total_limit < 1 or p_total_limit > 87
-       or p_priority is null or p_priority not between 0 and 2
+    -- Legacy callers still send budgets and priority. Only a Finazon
+    -- cooldown gates upstream access now.
+    if p_endpoint is null or p_endpoint not in ('price', 'ticker_snapshot', 'time_series', 'tickers')
        or p_lease is null or p_key is null or p_key !~ '^[0-9a-f]{64}$' then return '{"status":"denied"}'; end if;
-    insert into public.market_endpoint_budget(endpoint) values ('finazon-total') on conflict do nothing;
-    select * into total from public.market_endpoint_budget where endpoint = 'finazon-total' for update;
     insert into public.market_endpoint_budget(endpoint) values (p_endpoint) on conflict do nothing;
     select * into budget from public.market_endpoint_budget where endpoint = p_endpoint for update;
     stamp := clock_timestamp();
@@ -64,46 +41,17 @@ begin
        and coalesce(lease_until, '-infinity') <= stamp and coalesce(retain_until, '-infinity') <= stamp;
     select * into cached from public.market_acquisition_cache where endpoint = p_endpoint and cache_key = p_key;
     if cached.expires_at > stamp then
-        delete from public.market_acquisition_waiter where endpoint=p_endpoint and cache_key=p_key;
         return jsonb_build_object('status','hit','value',cached.value);
     end if;
     if cached.lease_until > stamp then
         if cached.retain_until > stamp then return jsonb_build_object('status','stale','value',cached.value); end if;
         return jsonb_build_object('status','busy','retryAt',extract(epoch from cached.lease_until));
     end if;
-    select coalesce(array_agg(t), '{}') into budget.calls from unnest(budget.calls) t where t > stamp - interval '60 seconds';
-    select coalesce(array_agg(t), '{}') into total.calls from unnest(total.calls) t where t > stamp - interval '60 seconds';
-    remaining := least(p_limit - cardinality(budget.calls), p_total_limit - cardinality(total.calls));
-    demand_priority := case when p_endpoint='time_series' then p_priority else 2 end;
-    delete from public.market_acquisition_waiter where endpoint=p_endpoint and seen_at < stamp - interval '80 seconds';
-    select * into waiting from public.market_acquisition_waiter where endpoint=p_endpoint and cache_key=p_key;
-    -- Priority only reserves otherwise available capacity. Within a class,
-    -- an existing queued symbol holds its place when another user joins it.
-    select count(*) into ahead from public.market_acquisition_waiter q
-        where q.endpoint=p_endpoint and q.cache_key<>p_key
-        and (q.priority > greatest(demand_priority,waiting.priority)
-             or (q.priority=greatest(demand_priority,waiting.priority) and q.queued_at <= coalesce(waiting.queued_at,stamp)));
-    if remaining <= ahead or budget.cooldown_until > stamp or total.cooldown_until > stamp then
-        if waiting.endpoint is not null or (select count(*) from public.market_acquisition_waiter q where q.endpoint=p_endpoint) < 256 then
-            insert into public.market_acquisition_waiter as q values (p_endpoint,p_key,demand_priority,stamp,stamp)
-                on conflict(endpoint,cache_key) do update set seen_at=excluded.seen_at,
-                priority=greatest(q.priority,excluded.priority);
-        end if;
-        -- Lower demand ceilings can require several credits to expire.
-        retry_at := greatest(stamp + case when remaining > 0 then interval '5 seconds' else interval '0 seconds' end,
-            budget.cooldown_until, total.cooldown_until,
-            (select t + interval '60 seconds' from unnest(budget.calls) t order by t
-                offset greatest(0,cardinality(budget.calls)-p_limit) limit
-                (case when cardinality(budget.calls)>=p_limit then 1 else 0 end)),
-            (select t + interval '60 seconds' from unnest(total.calls) t order by t
-                offset greatest(0,cardinality(total.calls)-p_total_limit) limit
-                (case when cardinality(total.calls)>=p_total_limit then 1 else 0 end)));
+    retry_at := budget.cooldown_until;
+    if retry_at > stamp then
         if cached.retain_until > stamp then return jsonb_build_object('status','stale','value',cached.value,'retryAt',extract(epoch from retry_at)); end if;
         return jsonb_build_object('status','limited','retryAt',extract(epoch from retry_at));
     end if;
-    delete from public.market_acquisition_waiter where endpoint=p_endpoint and cache_key=p_key;
-    update public.market_endpoint_budget set calls = array_append(budget.calls, stamp) where endpoint = p_endpoint;
-    update public.market_endpoint_budget set calls = array_append(total.calls, stamp) where endpoint = 'finazon-total';
     insert into public.market_acquisition_cache(endpoint,cache_key,lease,lease_until)
        values (p_endpoint,p_key,p_lease,stamp + interval '20 seconds')
        on conflict (endpoint,cache_key) do update set lease=excluded.lease, lease_until=excluded.lease_until;
@@ -116,15 +64,12 @@ returns boolean language plpgsql security definer set search_path = public, pg_t
 declare
     stamp timestamptz := clock_timestamp();
 begin
-    if p_cooldown > 0 then
-        perform 1 from public.market_endpoint_budget where endpoint = 'finazon-total' for update;
-    end if;
     perform 1 from public.market_endpoint_budget where endpoint = p_endpoint for update;
     if not exists (select 1 from public.market_acquisition_cache where endpoint = p_endpoint and cache_key = p_key
         and lease = p_lease and lease_until > stamp) then return false; end if;
     if p_cooldown > 0 then
         update public.market_endpoint_budget set cooldown_until =
-            greatest(cooldown_until, stamp + make_interval(secs => least(900,p_cooldown))) where endpoint in (p_endpoint, 'finazon-total');
+            greatest(cooldown_until, stamp + make_interval(secs => p_cooldown)) where endpoint = p_endpoint;
     end if;
     if p_value is null or p_ttl < 1 or p_retain < p_ttl or p_retain > 172800 or pg_column_size(p_value) > 300000 then
         update public.market_acquisition_cache set lease=null, lease_until=null where endpoint=p_endpoint and cache_key=p_key;

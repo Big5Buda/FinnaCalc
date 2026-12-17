@@ -1,6 +1,6 @@
 import { equityClock, equityCloseMinute, isRegularBar, previousEquitySession } from "./equity-sessions"
 import { teslaAggregateNeedsPatch, teslaFirstTradingDay, teslaPatchParams, teslaReaggregate, teslaSplitDay } from "./tesla-history"
-import { MarketAcquisition, MarketUnavailable, type Acquired, type Endpoint, type HistoryDemand } from "./acquisition"
+import { MarketAcquisition, MarketUnavailable, type Acquired, type Endpoint } from "./acquisition"
 import { equitySymbol, epoch, numeric, positive, type BarAdjustment, type BarTimeframe,
     type EquityMarketData, type MarketBar, type MarketListing, type MarketObservation } from "./contracts"
 
@@ -168,8 +168,7 @@ export class FinazonMarket implements EquityMarketData {
         return (await this.acquire(endpoint, parameters, ttl)).data
     }
 
-    private async acquire(endpoint: Endpoint, parameters: Record<string, string>, ttl: number,
-        demand: HistoryDemand = "interactive"): Promise<Acquired> {
+    private async acquire(endpoint: Endpoint, parameters: Record<string, string>, ttl: number): Promise<Acquired> {
         const key = this.env.FINAZON_API_KEY?.trim()
         if (!key) throw new MarketUnavailable("configuration")
         const params = new URLSearchParams(parameters)
@@ -188,14 +187,14 @@ export class FinazonMarket implements EquityMarketData {
                     const seconds = retry === null ? 60 : Number(retry)
                     const dateSeconds = retry === null ? 60 : (Date.parse(retry) - this.clock()) / 1000
                     const delay = Number.isFinite(seconds) ? seconds : Number.isFinite(dateSeconds) ? dateSeconds : 60
-                    throw new MarketUnavailable("capacity", Math.max(60, Math.min(900, Math.ceil(delay))))
+                    throw new MarketUnavailable("capacity", Math.max(1, Math.min(2147483647, Math.ceil(delay))))
                 }
                 throw new MarketUnavailable("upstream")
             }
             const data: unknown = await response.json().catch(() => { throw new MarketUnavailable("upstream") })
             if (!data || typeof data !== "object") throw new MarketUnavailable("upstream")
             return { value: { data }, negative: Array.isArray(object(data).data) && (object(data).data as unknown[]).length === 0 }
-        }, demand)
+        })
     }
 
     async observation(raw: string): Promise<MarketObservation | null> {
@@ -209,7 +208,7 @@ export class FinazonMarket implements EquityMarketData {
     }
 
     async minuteClose(ticker: string): Promise<QuoteReading | null> {
-        const value = await this.acquire("time_series", minuteParams(ticker), Math.max(300, finazonQuoteTTL(this.clock())), "supporting")
+        const value = await this.acquire("time_series", minuteParams(ticker), Math.max(300, finazonQuoteTTL(this.clock())))
         return this.parseReading(value, "regular-close")
     }
 
@@ -282,7 +281,7 @@ export class FinazonMarket implements EquityMarketData {
      * One date-pinned split-adjusted daily request spanning the prior session
      * through the target session. The window holds one row per calendar day,
      * enough for the non-session rows (Finazon also returns Saturdays) that
-     * may sit between them. Supporting demand on the shared time_series quota.
+     * may sit between them.
      */
     async dailyPair(raw: string, prior: string, target: string): Promise<Acquired> {
         const ticker = equitySymbol(raw)
@@ -293,7 +292,7 @@ export class FinazonMarket implements EquityMarketData {
             ticker: finazonTicker(ticker), interval: "1d", order: "asc", prepost: "false", adjust: "splits",
             start_at: String(from / 1000), end_at: String((to + day) / 1000 - 1),
             page: "0", page_size: String((to - from) / day + 1),
-        }, 86400, "supporting")
+        }, 86400)
     }
 
     private historyParams(ticker: string, timeframe: BarTimeframe, from: number, rows: number,
@@ -446,7 +445,7 @@ export class FinazonMarket implements EquityMarketData {
     }
 
     async history(raw: string, timeframe: BarTimeframe, start: Date, rows: number,
-        adjustment: BarAdjustment, demand: HistoryDemand = "interactive", sharedWeek = false): Promise<HistoryReading> {
+        adjustment: BarAdjustment, sharedWeek = false): Promise<HistoryReading> {
         const ticker = equitySymbol(raw)
         const from = start.getTime(), now = this.clock()
         if (!ticker || !Object.hasOwn(intervals, timeframe) || (adjustment !== "all" && adjustment !== "split")
@@ -456,11 +455,11 @@ export class FinazonMarket implements EquityMarketData {
         // caller cutoff locally and preserve the oldest acquisition in a paged result.
         const canonical = this.canonicalHistory(ticker, timeframe, from, adjustment, sharedWeek)
         if (canonical) {
-            const value = await this.acquire("time_series", canonical, this.historyTTL(timeframe), demand)
+            const value = await this.acquire("time_series", canonical, this.historyTTL(timeframe))
             const reading = { series: this.historySeries(value.data, now, from, rows, timeframe, true),
                 fetchedAt: value.fetchedAt ?? 0, expiresAt: value.expiresAt ?? 0, retryAt: value.retryAt }
             const enriched = await this.enrichHistory(ticker, timeframe, adjustment, reading, now,
-                (params, ttl) => this.acquire("time_series", params, ttl, demand), (object(value.data).data as unknown[]).length)
+                (params, ttl) => this.acquire("time_series", params, ttl), (object(value.data).data as unknown[]).length)
             if (!enriched) throw new MarketUnavailable("upstream")
             return enriched
         }
@@ -469,7 +468,7 @@ export class FinazonMarket implements EquityMarketData {
         let fetchedAt = Infinity, expiresAt = Infinity
         for (let page = 0; page < Math.ceil(rows / pageSize); page++) {
             const params = this.historyParams(ticker, timeframe, from, pageSize, adjustment, page)
-            const value = await this.acquire("time_series", params, this.historyTTL(timeframe), demand)
+            const value = await this.acquire("time_series", params, this.historyTTL(timeframe))
             const bars = finazonBars(value.data, now)
             all.push(...bars)
             fetchedAt = Math.min(fetchedAt, value.fetchedAt ?? 0)
@@ -478,7 +477,7 @@ export class FinazonMarket implements EquityMarketData {
         }
         const series = [...new Map(all.filter(bar => Date.parse(bar.t) >= from).map(bar => [bar.t, bar])).values()].slice(0, rows)
         const enriched = await this.enrichHistory(ticker, timeframe, adjustment, { series, fetchedAt, expiresAt }, now,
-            (params, ttl) => this.acquire("time_series", params, ttl, demand), series.length)
+            (params, ttl) => this.acquire("time_series", params, ttl), series.length)
         if (!enriched) throw new MarketUnavailable("upstream")
         return enriched
     }
