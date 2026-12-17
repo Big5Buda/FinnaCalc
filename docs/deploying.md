@@ -49,6 +49,15 @@ NEXT_PUBLIC_SITE_ORIGIN=https://www.finnacalc.com
 when the site is built, not per request. Change it and redeploy, or nothing
 happens.
 
+## Finazon provider limits
+
+Apply `apps/app/supabase/market_acquisition.sql` before deploying the backend
+that removes local per-minute quotas. The updated function retains its RPC
+signature for rolling deployments and preserves cache and lease records.
+New backend requests send a null legacy quota argument and fail closed
+until the database update is installed. Finazon 429 responses record the
+provider's retry time for the affected endpoint. No iOS release is required.
+
 ## Market rankings (Finazon, fixed six)
 
 `GET /api/market-rankings?scope=finazon-basic` serves the top three most
@@ -75,8 +84,8 @@ iOS builds label this route's volume as extended-hours trading-day volume.
 
 No new environment, account, migration or job. Evidence is the canonical
 split-adjusted 5-minute chart series Stock Detail's 1D view already caches,
-refreshed for missing or lagging symbols as `supporting` demand on the shared
-`time_series` quota (at most `FINAZON_RPM_TIME_SERIES` − 2 calls per request).
+refreshed for missing or lagging symbols through the shared Finazon cache
+and provider cooldown.
 All six are compared at one shared cutoff on one session: price is the close of
 the bar ending at `asOf`, change is against the prior session's closing bar from
 the same series (both closes finite and positive), and volume sums the provider-reported share volume of the

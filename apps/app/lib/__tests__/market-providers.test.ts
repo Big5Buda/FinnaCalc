@@ -45,7 +45,7 @@ describe("market providers", () => {
         expect(rpc.mock.calls.filter(([name]) => name === "market_acquire")).toHaveLength(2)
     })
 
-    test("coalesces exact concurrent work, fails closed without a limiter, and records cooldown", async () => {
+    test("coalesces exact concurrent work, fails closed without the shared cache, and records cooldown", async () => {
         const rpc = vi.fn(async (name: string, _args: Record<string, unknown>) =>
             name === "market_acquire" ? { status: "claimed" } : true)
         const acq = new MarketAcquisition(rpc, { FINAZON_CACHE_RETENTION_SECONDS: "0" })
@@ -58,6 +58,18 @@ describe("market providers", () => {
         await expect(new MarketAcquisition(null, {}).get("ticker_snapshot", a, 60, load)).rejects.toMatchObject({ reason: "configuration" })
         await expect(acq.get("ticker_snapshot", a, 60, async () => { throw new MarketUnavailable("capacity", 72) })).rejects.toThrow()
         expect(rpc.mock.calls.at(-1)?.[1]).toMatchObject({ p_cooldown: 72 })
+    })
+
+    test("records a Finazon Retry-After without replacing it with a local minute", async () => {
+        const rpc = vi.fn(async (name: string, _args: Record<string, unknown>) =>
+            name === "market_acquire" ? { status: "claimed" } : true)
+        const env = { FINAZON_API_KEY: "fixture" }
+        const fetcher = vi.fn(async () => new Response(null, { status: 429, headers: { "Retry-After": "12" } }))
+        const provider = new FinazonMarket(new MarketAcquisition(rpc, env), fetcher as typeof fetch, env, () => now)
+        vi.spyOn(console, "warn").mockImplementationOnce(() => undefined)
+        await expect(provider.displayPrice("AAPL")).rejects.toMatchObject({ reason: "capacity", cooldown: 12 })
+        expect(rpc.mock.calls.at(-1)?.[1]).toMatchObject({ p_cooldown: 12 })
+        expect(fetcher).toHaveBeenCalledTimes(1)
     })
 
 })

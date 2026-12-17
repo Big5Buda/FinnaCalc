@@ -108,7 +108,7 @@ describe("exact-session daily bars", () => {
             "2026-12-04", "2026-12-07").kind).toBe("unresolved")
     })
 
-    it("requests one date-pinned split-adjusted daily window on the supporting tier", async () => {
+    it("requests one date-pinned split-adjusted daily window without an application quota", async () => {
         const args: Record<string, unknown>[] = []
         const fetched: URLSearchParams[] = []
         const rpc = async (name: string, input: Record<string, unknown>) => {
@@ -126,7 +126,7 @@ describe("exact-session daily bars", () => {
         expect(Object.fromEntries(fetched[0])).toEqual({ ticker: "AAPL", interval: "1d", order: "asc", prepost: "false", adjust: "splits",
             start_at: String(at("2026-12-04T00:00:00Z") / 1000), end_at: String(at("2026-12-08T00:00:00Z") / 1000 - 1), page: "0", page_size: "4" })
         expect([fetched[1].get("ticker"), fetched[1].get("page_size")]).toEqual(["BRK.B", "2"])
-        expect(args.map(a => [a.p_limit, a.p_priority])).toEqual([[2, 0], [2, 0]]) // default 4/min minus the 2 reserved for users
+        expect(args.map(a => a.p_limit)).toEqual([null, null]) // default 4/min minus the 2 reserved for users
         await expect(market.dailyPair("AAPL", "2026-12-07", "2026-12-04")).rejects.toThrow(MarketUnavailable)
     })
 })

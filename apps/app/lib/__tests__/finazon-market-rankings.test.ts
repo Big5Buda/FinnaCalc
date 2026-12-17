@@ -58,11 +58,11 @@ function monday(through: number, overrides: Record<string, Partial<Spec>> = {}) 
 }
 const flat = (overrides: Record<string, Partial<Spec>> = {}) => day({ base: 100, volume: 10 }, overrides)
 
-function harness(feed: Feed, options: { claims?: number; retryIn?: number; env?: Record<string, string>; fail?: string[] } = {}) {
+function harness(feed: Feed, options: { claims?: number; retryIn?: number; fail?: string[] } = {}) {
     const cache = new Map<string, Acquired>()
     const fetched: URLSearchParams[] = []
     let claims = options.claims ?? Infinity
-    const env = { FINAZON_API_KEY: "fixture", ...options.env }
+    const env = { FINAZON_API_KEY: "fixture" }
     const rpc = async (name: string, args: Record<string, unknown>) => {
         const key = String(args.p_key)
         if (name === "market_read") return Object.fromEntries((args.p_keys as string[]).map(k => [k, cache.get(k)]))
@@ -84,7 +84,7 @@ function harness(feed: Feed, options: { claims?: number; retryIn?: number; env?:
     }) as typeof fetch
     const market = new FinazonMarket(new MarketAcquisition(rpc, env), fetcher, env, () => Date.now())
     return {
-        market, fetched, env,
+        market, fetched,
         /** Warm the canonical chart entries, as Stock Detail's 1D view does. */
         async prime(now: number, symbols: string[] = SIX) {
             vi.setSystemTime(now)
@@ -93,7 +93,7 @@ function harness(feed: Feed, options: { claims?: number; retryIn?: number; env?:
         },
         run(now: number) {
             vi.setSystemTime(now)
-            return finazonMarketRankings(market, now, env)
+            return finazonMarketRankings(market, now)
         },
     }
 }
@@ -299,13 +299,9 @@ describe("market rankings evidence", () => {
 })
 
 describe("market rankings acquisition", () => {
-    it("warms a cold cache within the supporting budget and answers warming meanwhile", async () => {
+    it("requests all six cold symbols when the provider has capacity", async () => {
         const h = harness(weekFeed(monday(660)))
-        await expect(h.run(MON_1102)).rejects.toMatchObject({ reason: "capacity", cooldown: 60 })
-        expect(h.fetched).toHaveLength(2) // FINAZON_RPM_TIME_SERIES 4 leaves 2 for supporting demand
-        await expect(h.run(MON_1102 + 60_000)).rejects.toMatchObject({ reason: "capacity" })
-        expect(h.fetched).toHaveLength(4)
-        const result = await h.run(MON_1102 + 120_000)
+        const result = await h.run(MON_1102)
         expect(result).toMatchObject({ session: "intraday", asOf: "2026-12-07T16:00:00.000Z" })
         expect(h.fetched).toHaveLength(6)
         expect(new Set(h.fetched.map(p => p.get("ticker")))).toEqual(new Set(SIX))
@@ -316,7 +312,7 @@ describe("market rankings acquisition", () => {
         }
     })
 
-    it("refreshes only expired lagging symbols and stays within budget", async () => {
+    it("refreshes expired lagging symbols through the new cutoff", async () => {
         const feed = weekFeed(monday(660))
         const h = harness(feed)
         await h.prime(MON_1102)
@@ -324,46 +320,28 @@ describe("market rankings acquisition", () => {
         for (const symbol of SIX) feed[symbol]["2026-12-07"] = { ...feed[symbol]["2026-12-07"], through: 670 }
         const before = h.fetched.length
         const result = await h.run(MON_1102 + 10 * 60_000)
-        expect(h.fetched.length - before).toBe(2)
-        // Two refreshed symbols reach 11:10, the rest stay at 11:00: one shared cutoff.
-        expect(result).toMatchObject({ session: "intraday", asOf: "2026-12-07T16:00:00.000Z" })
+        expect(h.fetched.length - before).toBe(6)
+        expect(result).toMatchObject({ session: "intraday", asOf: "2026-12-07T16:10:00.000Z" })
     })
 
-    it("answers warming with the shared quota's retry time when acquisitions are refused", async () => {
+    it("answers warming with the provider cooldown's retry time when acquisitions are refused", async () => {
         const h = harness(weekFeed(monday(660)), { claims: 0, retryIn: 45 })
         await expect(h.run(MON_1102)).rejects.toMatchObject({ reason: "capacity", cooldown: 45 })
         expect(h.fetched).toHaveLength(0)
     })
 
-    it("is unavailable, not warming, when the configured budget is zero", async () => {
-        for (const env of [{ FINAZON_RPM_TIME_SERIES: "0" }, { FINAZON_RPM_TOTAL: "0" }] as Record<string, string>[]) {
-            const h = harness(weekFeed(monday(660)), { env })
-            await expect(h.run(MON_1102)).rejects.toMatchObject({ reason: "upstream" })
-            expect(h.fetched).toHaveLength(0)
-        }
-        // A rankable cached verdict still answers.
-        const warm = harness(weekFeed(monday(660)))
-        await warm.prime(MON_1102)
-        const later = MON_1102 + 10 * 60_000
-        vi.setSystemTime(later)
-        const before = warm.fetched.length
-        await expect(finazonMarketRankings(warm.market, later, { ...warm.env, FINAZON_RPM_TIME_SERIES: "0" }))
-            .resolves.toMatchObject({ session: "intraday" })
-        expect(warm.fetched.length).toBe(before)
-    })
-
     it("fails closed without retry advice when the provider errors", async () => {
-        const h = harness(weekFeed(monday(660)), { env: { FINAZON_RPM_TIME_SERIES: "8" }, fail: ["NVDA"] })
+        const h = harness(weekFeed(monday(660)), { fail: ["NVDA"] })
         vi.spyOn(console, "warn").mockImplementation(() => undefined)
         await expect(h.run(MON_1102)).rejects.toMatchObject({ reason: "upstream" })
         expect(h.fetched).toHaveLength(6)
     })
 
     it("coalesces concurrent requests into one evaluation", async () => {
-        const h = harness(weekFeed(monday(660)), { env: { FINAZON_RPM_TIME_SERIES: "8" } })
+        const h = harness(weekFeed(monday(660)))
         vi.setSystemTime(MON_1102)
-        const first = sharedMarketRankings(h.market, MON_1102, h.env)
-        const second = sharedMarketRankings(h.market, MON_1102, h.env)
+        const first = sharedMarketRankings(h.market, MON_1102)
+        const second = sharedMarketRankings(h.market, MON_1102)
         expect(second).toBe(first)
         await expect(first).resolves.toMatchObject({ session: "intraday" })
         expect(h.fetched).toHaveLength(6)
@@ -414,7 +392,7 @@ describe("GET /api/market-rankings", () => {
 
     it("answers 429 rankings_warming with Retry-After while warming and 503 otherwise", async () => {
         const { GET } = await import("../../app/api/market-rankings/route")
-        const cold = harness(weekFeed(monday(660)))
+        const cold = harness(weekFeed(monday(660)), { claims: 0, retryIn: 60 })
         vi.setSystemTime(MON_1102)
         routeMarket.current = cold.market
         let response = await GET(request())

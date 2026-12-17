@@ -1,7 +1,6 @@
 import { equityClock, equityCloseMinute, isClosingObservation } from "./equity-sessions"
-import { createHash } from "node:crypto"
 import { companyNames } from "../investing/names"
-import { MarketUnavailable, marketDatabase } from "./acquisition"
+import { forMarketBatch, MarketUnavailable, marketDatabase } from "./acquisition"
 import { equitySymbol, type MarketListing } from "./contracts"
 import { FinazonMarket, finazonQuoteTTL, finazonTicker, preferredReading, type QuoteReading } from "./finazon"
 import { currentMarketObservation } from "./market-wire"
@@ -72,25 +71,21 @@ export async function quoteReadings(provider: Reader, symbols: string[], refresh
         return !reading || !readingIsCurrent(reading, now) || (refresh === "single" && reading.basis !== "snapshot")
     }).sort()
     if (refresh === "none" || !missing.length) return bySymbol
-    // Rotate equally across a stable request set instead of always favoring
-    // alphabetical symbols. The durable budget also bounds overlapping sets
-    // arriving from different clients and hosts.
-    const bucket = Math.floor(now / 60_000)
-    const offset = (bucket + createHash("sha256").update(missing.join(",")).digest().readUInt32BE(0)) % missing.length
-    const choose = missing[offset]
-    async function attempt(read: (ticker: string) => Promise<QuoteReading | null>) {
-        try { return await read(choose) }
-        catch (error) {
-            if (!(error instanceof MarketUnavailable) || error.reason === "configuration") throw error
-            return null
+    await forMarketBatch(missing, async symbol => {
+        async function attempt(read: () => Promise<QuoteReading | null>) {
+            try { return await read() }
+            catch (error) {
+                if (!(error instanceof MarketUnavailable) || error.reason === "configuration") throw error
+                return null
+            }
         }
-    }
-    const current = bySymbol.get(choose) ?? null
-    const snapshot = refresh === "single" ? await attempt(ticker => provider.snapshot(ticker)) : null
-    const serveMinutes = refresh === "batch" || (!snapshot && (!current || !readingIsCurrent(current, now)))
-    const minute = serveMinutes ? await attempt(ticker => provider.minuteClose(ticker)) : null
-    const reading = preferredReading(snapshot ?? current, minute ?? current, now)
-    if (reading) bySymbol.set(choose, reading)
+        const current = bySymbol.get(symbol) ?? null
+        const snapshot = refresh === "single" ? await attempt(() => provider.snapshot(symbol)) : null
+        const serveMinutes = refresh === "batch" || (!snapshot && (!current || !readingIsCurrent(current, now)))
+        const minute = serveMinutes ? await attempt(() => provider.minuteClose(symbol)) : null
+        const reading = preferredReading(snapshot ?? current, minute ?? current, now)
+        if (reading) bySymbol.set(symbol, reading)
+    })
     return bySymbol
 }
 

@@ -1,5 +1,5 @@
 import { symbolProfile } from "../investing/catalog"
-import { historyQuota, marketQuota, MarketUnavailable } from "./acquisition"
+import { MarketUnavailable } from "./acquisition"
 import type { MarketBar } from "./contracts"
 import {
     easternInstant, equityCalendarCovers, equityClock, equityCloseMinute, isRegularBar, previousEquitySession,
@@ -64,7 +64,6 @@ export type RankingMarket = Pick<FinazonMarket, "cachedHistory" | "history">
 export type RankingCandidate = { day: string; prior: string; close: number; live: boolean }
 type Measured = { symbol: string; volume: number; changePct: number; price: number }
 type Verdict = { sessionDate: string; session: MarketRankings["session"]; asOf: number; rows: Measured[] }
-type Env = Readonly<Record<string, string | undefined>>
 
 const OPEN = 570
 const BAR = 5
@@ -205,7 +204,7 @@ function recoverable(reading: HistoryReading | null, goal: { at: number }) {
     return !reading || reading.fetchedAt * 1000 < goal.at + VENDOR_GRACE_MS
 }
 
-export async function finazonMarketRankings(market: RankingMarket, now = Date.now(), env: Env = process.env): Promise<MarketRankings> {
+export async function finazonMarketRankings(market: RankingMarket, now = Date.now()): Promise<MarketRankings> {
     const candidates = rankingCandidates(now)
     const symbols = [...RANKED_SYMBOLS]
     const start = new Date(now - HISTORY_DAYS * DAY_MS)
@@ -215,24 +214,13 @@ export async function finazonMarketRankings(market: RankingMarket, now = Date.no
     const lagging = () => symbols.map((_, index) => index)
         .filter(index => behind(readings[index], candidates[0], goal, now) && recoverable(readings[index], goal))
 
-    // Bounded supporting refresh on the shared quota: cold symbols first, then
-    // expired ones, rotated per minute so a capped budget reaches all six.
-    const refreshable = lagging().filter(index => !readings[index] || readings[index]!.expiresAt <= nowSeconds)
-    const { rpm, total } = marketQuota("time_series", env)
-    const budget = Math.min(historyQuota("supporting", rpm), total, symbols.length)
-    const bucket = Math.floor(now / 60_000)
-    const chosen = [refreshable.filter(index => !readings[index]), refreshable.filter(index => readings[index])]
-        .flatMap(group => {
-            if (!group.length) return []
-            const offset = bucket * budget % group.length
-            return [...group.slice(offset), ...group.slice(0, offset)]
-        }).slice(0, budget)
-    const nextMinute = (bucket + 1) * 60
+    const chosen = lagging().filter(index => !readings[index] || readings[index]!.expiresAt <= nowSeconds)
+    const nextMinute = (Math.floor(now / 60_000) + 1) * 60
     const retryAt = new Map<number, number>()
     const failed = new Set<number>()
     await Promise.all(chosen.map(async index => {
         try {
-            const updated = await market.history(symbols[index], "5Min", start, HISTORY_ROWS, "split", "supporting")
+            const updated = await market.history(symbols[index], "5Min", start, HISTORY_ROWS, "split")
             if (!readings[index] || updated.fetchedAt >= readings[index]!.fetchedAt) readings[index] = updated
             if (updated.retryAt) retryAt.set(index, updated.retryAt)
         } catch (error) {
@@ -248,9 +236,7 @@ export async function finazonMarketRankings(market: RankingMarket, now = Date.no
         if (verdict) return present(verdict)
     }
     // Warming only while some lagging symbol can still catch up; otherwise the
-    // data genuinely is not there and a retry would be futile. A zero budget
-    // cannot warm anything until configuration changes.
-    if (budget === 0) throw new MarketUnavailable("upstream")
+    // data genuinely is not there and a retry would be futile.
     const waits = lagging().filter(index => !failed.has(index)).map(index => {
         const known = retryAt.get(index)
         if (known && known > nowSeconds) return known
@@ -265,12 +251,12 @@ let inflight: Promise<MarketRankings> | null = null
 
 /**
  * Concurrent requests on one instance share a single evaluation; across
- * instances the acquisition layer's durable cache and quota coalesce the
+ * instances the acquisition layer's durable cache coalesces the
  * vendor calls. A failure is never kept: the next request evaluates again.
  */
-export function sharedMarketRankings(market: RankingMarket, now = Date.now(), env: Env = process.env): Promise<MarketRankings> {
+export function sharedMarketRankings(market: RankingMarket, now = Date.now()): Promise<MarketRankings> {
     if (inflight) return inflight
-    const task = finazonMarketRankings(market, now, env).finally(() => { if (inflight === task) inflight = null })
+    const task = finazonMarketRankings(market, now).finally(() => { if (inflight === task) inflight = null })
     inflight = task
     return task
 }
