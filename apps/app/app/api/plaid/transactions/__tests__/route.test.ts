@@ -2,10 +2,10 @@ import { beforeEach, expect, it, vi } from "vitest"
 import type { NextRequest } from "next/server"
 import type { TransactionsGetRequest } from "plaid"
 
-const mocks = vi.hoisted(() => ({ user: vi.fn(), gate: vi.fn(), load: vi.fn(), link: vi.fn(), transactionsGet: vi.fn() }))
+const mocks = vi.hoisted(() => ({ user: vi.fn(), gate: vi.fn(), load: vi.fn(), link: vi.fn(), transactionsGet: vi.fn(), institutionsGetById: vi.fn() }))
 vi.mock("@/lib/plaid", () => ({
     isPlaidConfigured: () => true,
-    getPlaidClient: () => ({ transactionsGet: mocks.transactionsGet }),
+    getPlaidClient: () => ({ transactionsGet: mocks.transactionsGet, institutionsGetById: mocks.institutionsGetById }),
 }))
 vi.mock("@/lib/supabase-auth", () => ({ verifiedAppUserId: mocks.user }))
 vi.mock("@/lib/plaid-feature-access", () => ({ plaidFeatureError: mocks.gate }))
@@ -55,6 +55,48 @@ beforeEach(() => {
     mocks.gate.mockResolvedValue(null)
     mocks.load.mockResolvedValue([first])
     mocks.link.mockResolvedValue(second.itemId)
+})
+
+it("only publishes US country evidence from an exact, unambiguous Plaid institution match", async () => {
+    mocks.load.mockResolvedValue([first, second])
+    mocks.transactionsGet.mockImplementation(async (input: TransactionsGetRequest) => {
+        const item = input.access_token === first.accessToken ? first : second
+        const response = page(input, 501)
+        return { data: { ...response.data, item: { item_id: item.itemId, institution_id: `ins-${item.itemId}` } } }
+    })
+    mocks.institutionsGetById.mockImplementation(async ({ institution_id }) => ({
+        data: { institution: { institution_id, country_codes: institution_id === "ins-first" ? ["US"] : ["US", "CA"] } },
+    }))
+    const result = await (await POST(request())).json()
+    expect(result.accounts).toHaveLength(2)
+    expect(result.accounts[0]).toMatchObject({ accountId: "first-token-account", institutionCountryCode: "US", reportedCurrency: "CAD" })
+    expect(result.accounts[1]).not.toHaveProperty("institutionCountryCode")
+    expect(mocks.institutionsGetById.mock.calls.map(([input]) => input)).toEqual([
+        { institution_id: "ins-first", country_codes: ["US"] },
+        { institution_id: "ins-second", country_codes: ["US"] },
+    ])
+})
+
+it("keeps the bank snapshot when institution metadata is unavailable and skips lookup for USD-only Items", async () => {
+    mocks.load.mockResolvedValue([first, second])
+    mocks.transactionsGet.mockImplementation(async (input: TransactionsGetRequest) => {
+        const item = input.access_token === first.accessToken ? first : second
+        const { data } = page(input, 1)
+        if (item === second) {
+            data.transactions[0].iso_currency_code = "USD"
+            data.accounts[0].balances.iso_currency_code = "USD"
+        }
+        return { data: { ...data, item: { item_id: item.itemId, institution_id: `ins-${item.itemId}` } } }
+    })
+    mocks.institutionsGetById.mockRejectedValue(new Error("Institution lookup unavailable"))
+    const response = await POST(request())
+    expect(response.status).toBe(200)
+    const result = await response.json()
+    expect(result.transactions).toHaveLength(2)
+    expect(result.accounts).toHaveLength(2)
+    expect(result.accounts.every((account: object) => !("institutionCountryCode" in account))).toBe(true)
+    expect(mocks.institutionsGetById).toHaveBeenCalledTimes(1)
+    expect(mocks.institutionsGetById).toHaveBeenCalledWith({ institution_id: "ins-first", country_codes: ["US"] }, expect.anything())
 })
 
 it("verifies identity and budgeting access before reading any bank", async () => {

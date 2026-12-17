@@ -1,5 +1,6 @@
 import { plaidFeatureError } from "@/lib/plaid-feature-access"
 import { NextRequest, NextResponse } from "next/server"
+import { CountryCode } from "plaid"
 import { getPlaidClient, isPlaidConfigured } from "@/lib/plaid"
 import { BankConnectionLimitError, BankConnectionOwnershipError, loadItems, type PlaidItem } from "@/lib/plaid-items"
 import { linkBankForUser } from "@/lib/plaid-bank-link"
@@ -14,6 +15,7 @@ export const maxDuration = 60
 const HISTORY_START = "1970-01-01"
 const ITEMS_PER_BATCH = 3
 const READ_TIMEOUT_MS = 50_000
+const INSTITUTION_TIMEOUT_MS = 2_000
 
 function institutionKey(item: PlaidItem) {
     return (item.institution ?? "Bank").trim().toLowerCase()
@@ -43,6 +45,7 @@ export interface BankAccountBalance {
     type: string | null
     subtype: string | null
     institution?: string
+    institutionCountryCode?: "US"
     /** Ledger balance. null when Plaid has none for the account type. */
     current: number | null
     /** Spendable now — differs from `current` by pending activity. */
@@ -54,6 +57,7 @@ export interface BankAccountBalance {
 async function readItem(item: PlaidItem, endDate: string, signal: AbortSignal) {
     try {
         const client = getPlaidClient()
+        let institutionId: string | null | undefined
         const data = await readTransactionPages(async (offset, count) => {
             const response = await client.transactionsGet({
                 access_token: item.accessToken,
@@ -61,9 +65,30 @@ async function readItem(item: PlaidItem, endDate: string, signal: AbortSignal) {
                 end_date: endDate,
                 options: { count, offset },
             }, { signal })
+            if (offset === 0 && response.data.item?.item_id === item.itemId) {
+                institutionId = response.data.item.institution_id
+            }
             return response.data
         })
-        return { item, data } as const
+        const hasNonUSD = (code: string | null | undefined) => !!code && code !== "USD"
+        let institutionCountryCode: "US" | undefined
+        if (institutionId && (data.accounts.some(account => hasNonUSD(account.balances.iso_currency_code))
+            || data.transactions.some(transaction => !transaction.pending && hasNonUSD(transaction.iso_currency_code)))) {
+            try {
+                const { data: { institution } } = await client.institutionsGetById({
+                    institution_id: institutionId,
+                    country_codes: [CountryCode.Us],
+                }, { signal: AbortSignal.any([signal, AbortSignal.timeout(INSTITUTION_TIMEOUT_MS)]) })
+                // A lookup filtered to US is not itself country evidence.
+                if (institution.institution_id === institutionId && institution.country_codes.length === 1
+                    && institution.country_codes[0] === CountryCode.Us) {
+                    institutionCountryCode = "US"
+                }
+            } catch {
+                // Missing metadata excludes conversion without discarding the bank snapshot.
+            }
+        }
+        return { item, data, institutionCountryCode } as const
     } catch (error) {
         const plaidError = error as { response?: { data?: { error_code?: string } } } | null
         return { item, code: plaidError?.response?.data?.error_code } as const
@@ -183,7 +208,7 @@ export async function POST(req: NextRequest) {
 
         const transactions: BankTransaction[] = []
         const accounts: BankAccountBalance[] = []
-        for (const { item, data } of results) {
+        for (const { item, data, institutionCountryCode } of results) {
             // Installed clients replace snapshots by displayed institution
             // name. Withhold the whole group if an Item in it failed.
             if (!data || staleKeys.has(institutionKey(item))) continue
@@ -215,6 +240,7 @@ export async function POST(req: NextRequest) {
                     type: (a.type as string) ?? null,
                     subtype: (a.subtype as string) ?? null,
                     institution: item.institution ?? undefined,
+                    institutionCountryCode,
                     current: a.balances?.current ?? null,
                     available: a.balances?.available ?? null,
                     currency: a.balances?.iso_currency_code || "USD",
