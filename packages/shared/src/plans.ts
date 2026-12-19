@@ -59,12 +59,11 @@ export const PLANS: Plan[] = [
     {
         tier: "trader",
         name: "Investing Plus",
-        tagline: "See exactly what you own",
+        tagline: "Explore company financials and public filings",
         icon: "TrendingUp",
         monthly: 9.99,
         annual: 94.99,
         benefits: [
-            { icon: "BarChart3", text: "Portfolio Analysis: your mix, sectors, dividends, and a tax view" },
             { icon: "FileText", text: "Ten years of company financials you can actually read" },
             { icon: "Users", text: "Trade Tracker alerts for investors and insiders" },
             { icon: "Ban", text: "Ad-free investing" },

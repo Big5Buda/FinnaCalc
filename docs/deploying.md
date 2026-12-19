@@ -224,7 +224,7 @@ already installed. It stays until those builds are gone.
    `www` is still serving the old app, so nothing is down yet.
 5. Update the allowlists that validate an origin: Supabase (Site URL +
    redirect URLs), Google OAuth origins, Apple return URL, Stripe webhook
-   endpoint, SnapTrade redirect.
+   endpoint.
 6. Remove `finnacalc.com` and `www` from the app project, add them to the
    marketing project, update DNS. This is the cutover; expect a short gap.
 
@@ -240,22 +240,7 @@ Rolling back is step 6 in reverse and takes minutes.
   what keeps installed iOS builds working**
 - `app.finnacalc.com/sign-in` completes a real sign-in
 - Stripe test checkout completes and the webhook logs a 200
-- `/api/chat` streams, and the signed-in SnapTrade connection resolves its
-  server-stored session through the proxy (requires configured keys)
-
-## SnapTrade production key cutover
-
-Apply the additive ownership migration before deploying key-aware routes, then
-verify with the original registration key before enabling production registration.
-Both sensitive key pairs stay in place. `SNAPTRADE_USE_PRODUCTION_KEY=true`
-(Production only) makes the NEXT pair the **active key**; otherwise the original
-Test pair is active (the current state). Since December 2026 every account, new
-or existing, uses a session under the active key; sessions under the other key
-are preserved for reversal but never used. Deploy the isolation-aware backend,
-then apply `apps/app/supabase/snaptrade_key_isolation.sql` (composite primary
-key `(user_id, client_id)`, unique `st_user_id`, exact-owner deletion RPC).
-Follow the preparation, verification, ordering and reversal notes in
-[SnapTrade key cutover](snaptrade-key-cutover.md#active-key-session-isolation-december-2026).
+- Verify that /api/chat streams and Plaid banking works.
 
 ## Data left on the old origin
 
@@ -338,44 +323,8 @@ not read or forward the OAuth state.
    balances in the app cache. Do not delete or migrate Items or reset manual
    budgets to enable OAuth. See [Plaid's environment glossary](https://plaid.com/docs/quickstart/glossary/).
 
-## Optional brokerage execution release
+## Brokerage retirement
 
-Execution routes remain disabled unless `SNAPTRADE_TRADING_RELEASE_APPROVED=true`
-and the stored session's original client is explicitly approved. Approval can use
-`SNAPTRADE_TRADING_APPROVED_CLIENT_IDS` for known exact IDs or
-`SNAPTRADE_TRADING_APPROVED_KEY_NAMESPACES=original` / `next` for existing server
-credential slots. Namespaces do not select registration keys, migrate users or
-change `SNAPTRADE_USE_PRODUCTION_KEY`. Unknown namespaces and missing/conflicting
-credentials deny access. Clear/review namespace approval before replacing a key
-in either slot; approval otherwise follows the configured slot.
+The app and website no longer link brokerages or place orders. Old clients will lose these routes on rollout. The manual website portfolio stays in browser storage.
 
-Also require narrow reviewed `SNAPTRADE_TRADING_BROKER_CAPABILITIES` and working
-version-3 order review storage. Prepare/apply the exact reviewed additive SQL only
-after the metadata preflight; use its read-only postflight to verify RLS, ACLs and
-version without consuming a review. No production fixture orders or reviews.
-New trading consent flows additionally require
-`SNAPTRADE_TRADE_CONNECTIONS_ENABLED=true`. Current artifact explicitly declares
-its included execution/upgrade routes to status; default-off flags still prevent
-both direct submission and native readiness. Never enable flags on an artifact
-whose route manifest does not match its actual routes.
-
-Initial reviewed scope can be whole-share USD common stocks/ETFs, Market/Day and
-Limit/Day or GTC with brokerage preview. Actual original-key partner metadata,
-per-link consent, account eligibility and listing support must agree. Alpaca Paper
-requires details.is_paper=true; live ETRADE/ALPACA/SCHWAB require false. Missing
-paper/live marker fails closed. BUY and SELL require provider-confirmed cash account;
-SELL additionally requires confirmed long holdings. This does not certify settled funds or
-fixed market costs. Developer investing access does not bypass these checks.
-
-Before any release designate the restricted operator/evidence location and follow
-[order reconciliation](snaptrade-order-reconciliation.md). Unknown/submitting
-reviews are never unlocked by elapsed time, missing history or resubmission.
-Rollback disables execution and retains durable rows for authoritative broker
-reconciliation. Do not drop the review table or delete evidence to clear a lock.
-
-Version3 captures durable owner generation before any provider review reads,
-compares it at atomic creation/consume, increments on claim and terminal resolution,
-and invalidates older reviews. Only exact known acknowledged orders can use bounded
-real-time terminal detail reconciliation; submitting/unknown remains manual. The
-next order always requires a new review and fresh provider reads. No automatic
-resubmission or timed unlock. See the reconciliation runbook for exact guarantees.
+Before rollout, reconcile prior grants with the provider and plan support for affected owners. Existing credentials, historical schema migrations and remote authorizations have not been removed. Do not drop the legacy session table. Account deletion checks for a remaining owner row before touching Apple, bank or account data. A row or unreadable store requires support intervention. Verify the table exists and is accessible to the service role before deployment.

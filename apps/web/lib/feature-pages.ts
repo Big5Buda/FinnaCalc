@@ -143,23 +143,23 @@ export const FEATURE_PAGES: Record<string, FeaturePage> = {
     "investing/portfolio": {
         family: "investing",
         title: "Portfolio",
-        headline: "Your actual holdings, with their actual cost basis.",
-        lede: "Connect your brokerage through SnapTrade and see the portfolio you really have — positions, cost basis, performance — not a demo of someone else's.",
+        headline: "Track your holdings and cost basis.",
+        lede: "Enter shares, purchase costs and prices to see how your portfolio is doing.",
         points: [
             {
-                title: "Read from your brokerage",
-                body: "Positions and balances come from the account itself. Your login goes to SnapTrade, never to us.",
+                title: "Enter your holdings",
+                body: "Save positions in this browser and update them as your holdings change.",
             },
             {
                 title: "View-only, by design",
-                body: "FinnaCalc reads your holdings and order history. It can't place or cancel orders — you trade with your own broker, and FinnaCalc never holds your money.",
+                body: "FinnaCalc does not place or cancel orders. You trade with your broker.",
             },
             {
                 title: "Analysis on what you own",
-                body: "Concentration, sector weight, how a position has moved since you bought it — computed from your data, on your screen.",
+                body: "Review portfolio weights and changes in value using the prices you enter.",
             },
         ],
-        note: "Brokerage connections require a signed-in account, because there has to be somewhere to put them.",
+        note: "Your manual portfolio stays in this browser.",
     },
     "investing/watchlist": {
         family: "investing",
@@ -389,8 +389,8 @@ export const SECTION_INDEXES: Record<string, SectionIndex> = {
     investing: {
         family: "investing",
         title: "Investing",
-        headline: "Live prices, your actual holdings, ten years of filings.",
-        lede: "Research like you mean it: quotes, the screener, insider and fund filings, and your real portfolio, linked view-only. Trades happen at your own brokerage — we never touch the money.",
+        headline: "Market research and a manual portfolio.",
+        lede: "Compare quotes, screen stocks, follow public filings and track the holdings you enter in your browser.",
     },
     taxes: {
         family: "taxes",

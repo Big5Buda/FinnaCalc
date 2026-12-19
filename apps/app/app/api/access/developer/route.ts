@@ -9,7 +9,7 @@ export async function GET(req: NextRequest) {
     if (!owner) return Response.json({ error: "Sign in to view developer access." }, { status: 401, headers })
     const enabled = developerInvestingAccess(owner)
     // Booleans about the caller only; never the allowlists themselves.
-    return Response.json({ bankingDeveloperAccess: developerBankingAccess(owner), investingDeveloperAccess: enabled, unlimitedBrokerageConnections: enabled,
+    return Response.json({ bankingDeveloperAccess: developerBankingAccess(owner), investingDeveloperAccess: enabled, unlimitedBrokerageConnections: false,
         finnaBotPersonalContextDeveloperAccess: developerAIAccess(owner),
         planPreviewAccess: developerPlanPreviewAccess(owner) }, { headers })
 }

@@ -28,7 +28,7 @@ const sans = DM_Sans({ subsets: ["latin"], weight: "variable", variable: "--auth
 const PROOF_POINTS = [
     "Eleven calculators, free, with nothing to sign up for.",
     "Your budget, goals and history stay on your device.",
-    "Your brokerage holds your money and securities. You control connection permissions.",
+    "Your manual portfolio stays in this browser.",
     "Ten years of company filings, straight from the SEC.",
 ]
 

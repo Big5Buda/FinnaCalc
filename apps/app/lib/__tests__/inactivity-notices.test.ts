@@ -3,7 +3,6 @@ const m=vi.hoisted(()=>({user:"owner" as string|null,rpc:vi.fn(),error:null as a
 vi.mock("@/lib/supabase-auth",()=>({verifiedAppUserId:async()=>m.user}))
 vi.mock("@/lib/connection-inactivity",()=>({repairConfirmedCleanup:vi.fn(),verifiedInactivityPlan:async()=>"annual"}))
 vi.mock("@/lib/plaid-items",()=>({loadItems:async()=>[]}))
-vi.mock("@/lib/snaptrade-session",()=>({loadSession:async()=>null}))
 vi.mock("@/lib/connection-activity",()=>({missingActivityMigration:(e:any)=>e?.code==="PGRST202",activityAdmin:()=>({rpc:m.rpc,from:(table:string)=>{
  const filters:((r:any)=>boolean)[]=[]
  const q:any={select:()=>q,eq:(k:string,v:any)=>{filters.push(r=>r[k]===v);return q},is:(k:string,v:any)=>{filters.push(r=>r[k]===v);return q},in:(k:string,v:any[])=>{filters.push(r=>v.includes(r[k]));return q},order:()=>q,limit:()=>q,then:(r:any)=>r({data:(table==="connection_cleanup_receipts"?m.receipts:[]).filter(x=>filters.every(f=>f(x))),error:m.error})};return q

@@ -2,7 +2,6 @@ import { verifiedAppUserId } from "@/lib/supabase-auth"
 import { activityAdmin, missingActivityMigration } from "@/lib/connection-activity"
 import { repairConfirmedCleanup, verifiedInactivityPlan } from "@/lib/connection-inactivity"
 import { loadItems } from "@/lib/plaid-items"
-import { loadSession } from "@/lib/snaptrade-session"
 const headers={"Cache-Control":"private, no-store","Vary":"Authorization"}
 export const dynamic="force-dynamic"
 export async function GET(req:Request) {
@@ -20,13 +19,13 @@ export async function GET(req:Request) {
         const notices=(data??[]).filter(r=>r.banks_removed+r.brokerages_removed>0)
         if(!notices.length) return Response.json({notices:[]},{headers})
         await repairConfirmedCleanup(user)
-        const [banks,session,plan,removed]=await Promise.all([loadItems(user),loadSession(user),verifiedInactivityPlan(user),
+        const [banks,plan,removed]=await Promise.all([loadItems(user),verifiedInactivityPlan(user),
             db.from("connection_cleanup_removals").select("identity").eq("user_id",user).eq("kind","bank").in("receipt_id",notices.map(n=>n.id))])
         if(removed.error) throw removed.error
         const liveNames=new Set(banks.map(x=>(x.institution??"").toLowerCase()))
         const inactiveBankInstitutions=Array.from(new Set((removed.data??[]).map(r=>String(r.identity?.institution??"")).filter(x=>x&&!liveNames.has(x.toLowerCase()))))
         return Response.json({notices:notices.map(r=>({id:r.id,banksRemoved:r.banks_removed,brokeragesRemoved:r.brokerages_removed,completedAt:r.completed_at})),
-            banksRemaining:banks.length,inactiveBankInstitutions,brokerageConnected:session!=null,subscriptionActive:plan==="annual"||plan==="monthly"},{headers})
+            banksRemaining:banks.length,inactiveBankInstitutions,subscriptionActive:plan==="annual"||plan==="monthly"},{headers})
     } catch {return Response.json({error:"Connection notices are temporarily unavailable."},{status:503,headers})}
 }
 export async function POST(req:Request) {

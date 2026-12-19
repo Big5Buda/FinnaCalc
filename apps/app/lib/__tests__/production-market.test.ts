@@ -309,8 +309,8 @@ describe("production market route composition", () => {
         const noNewsFallback = await verified(request("/api/market-data/v1/market-news"),
             { params: Promise.resolve({ route: "market-news" }) })
         expect(noNewsFallback.headers.get("x-finna-market-source")).toBe("finazon-v1")
-        const denied = await verified(request("/api/market-data/v1/snaptrade"),
-            { params: Promise.resolve({ route: "snaptrade" }) })
+        const denied = await verified(request("/api/market-data/v1/unknown-provider"),
+            { params: Promise.resolve({ route: "unknown-provider" }) })
         expect(denied.status).toBe(404)
         expect(sends.every(url => url.hostname === "api.finazon.io")).toBe(true)
     })

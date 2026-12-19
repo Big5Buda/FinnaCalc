@@ -716,7 +716,7 @@ export const LESSONS: Lesson[] = [
         "type" : "bullets"
       },
       {
-        "text" : "Which one fits depends on the goal and on when the money is needed. Accounts are opened at a brokerage, directly with that brokerage. FinnaCalc doesn't open accounts or recommend a brokerage; it can connect an account you already have, view-only, through SnapTrade.",
+        "text" : "Which one fits depends on the goal and on when the money is needed. Accounts are opened at a brokerage, directly with that brokerage. FinnaCalc doesn't open accounts or recommend a brokerage.",
         "type" : "paragraph"
       },
       {

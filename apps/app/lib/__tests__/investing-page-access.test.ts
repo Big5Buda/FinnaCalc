@@ -38,7 +38,7 @@ describe("public Investing research", () => {
         expect(unstable_doesMiddlewareMatch({ config, url })).toBe(true)
     })
 
-    it.each(["/api/snaptrade/accounts", "/api/snaptrade/trade", "/api/market-overview", "/_next/static/app.js", "/favicon.ico"])("keeps %s outside page middleware", (url) => {
+    it.each(["/api/plaid/connections", "/api/market-overview", "/_next/static/app.js", "/favicon.ico"])("keeps %s outside page middleware", (url) => {
         expect(unstable_doesMiddlewareMatch({ config, url })).toBe(false)
     })
     it.each(research)("allows signed-out visitors to %s", (path) => {
