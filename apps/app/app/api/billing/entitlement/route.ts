@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server"
 import { isStripeConfigured } from "@/lib/stripe"
-import { entitlementIsActive, loadEntitlement } from "@/lib/billing-entitlements"
+import { entitlementGrantsAccess, loadEntitlement } from "@/lib/billing-entitlements"
 import { verifiedAppUserId } from "@/lib/supabase-auth"
 
 // The app's read side of billing: which tier this user holds, if any. The
@@ -18,7 +18,9 @@ export async function GET(req: NextRequest) {
 
     try {
         const row = await loadEntitlement(appUserId)
-        const active = entitlementIsActive(row)
+        // Status alone is not enough: a period that has ended grants nothing,
+        // matching the paid-feature gate. Shape unchanged for the web.
+        const active = entitlementGrantsAccess(row)
         return NextResponse.json({
             tier: active ? row?.tier ?? null : null,
             status: row?.status ?? null,
@@ -27,9 +29,7 @@ export async function GET(req: NextRequest) {
             active,
         })
     } catch (err) {
-        return NextResponse.json(
-            { error: err instanceof Error ? err.message : "Couldn't load your plan." },
-            { status: 500 }
-        )
+        console.warn("[billing-entitlement] unavailable", (err as { storeCode?: string })?.storeCode ?? "unknown")
+        return NextResponse.json({ error: "Couldn't load your plan." }, { status: 500 })
     }
 }
