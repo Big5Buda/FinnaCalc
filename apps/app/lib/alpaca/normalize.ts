@@ -158,6 +158,7 @@ export interface Asset {
     exchange: string | null
     status: string | null
     tradable: boolean | null
+    fractionable: boolean | null
 }
 
 export function parseAsset(body: unknown): Asset | null {
@@ -170,6 +171,7 @@ export function parseAsset(body: unknown): Asset | null {
         exchange: text(raw.exchange, 32),
         status: text(raw.status, 32),
         tradable: flag(raw.tradable),
+        fractionable: flag(raw.fractionable),
     }
 }
 

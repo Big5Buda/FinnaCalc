@@ -28,15 +28,16 @@ import type { PaperOrderRow } from "./store"
 
 const SYMBOL = /^[A-Z]{1,5}(?:\.[A-Z]{1,2})?$/
 const WHOLE_SHARES = /^[1-9][0-9]{0,6}$/
+const USD_AMOUNT = /^[1-9][0-9]{0,6}\.[0-9]{2}$/
 const CLIENT_ORDER_ID = /^[A-Za-z0-9._:-]{8,64}$/
 const LISTED_EXCHANGES = new Set(["NYSE", "NASDAQ", "ARCA", "NYSEARCA", "AMEX", "BATS"])
-const ALLOWED_FIELDS = new Set(["accountId", "symbol", "side", "quantity", "clientOrderId", "type", "timeInForce", "environment"])
+const ALLOWED_FIELDS = new Set(["accountId", "symbol", "side", "quantity", "notional", "clientOrderId", "type", "timeInForce", "environment"])
 
 interface Intent {
     accountId: string
     symbol: string
     side: "buy" | "sell"
-    qty: string
+    amount: { kind: "shares" | "dollars"; value: string }
     clientOrderId: string
 }
 
@@ -58,23 +59,58 @@ function parseIntent(body: unknown): Intent | Response {
     const symbol = typeof raw.symbol === "string" ? raw.symbol.trim().toUpperCase() : ""
     if (!SYMBOL.test(symbol)) return invalid("symbol", "Enter a US stock or ETF ticker.")
     if (raw.side !== "buy" && raw.side !== "sell") return invalid("side", "Side must be buy or sell.")
-    if (typeof raw.quantity !== "string" || !WHOLE_SHARES.test(raw.quantity)) {
-        return invalid("quantity", "Quantity must be a whole number of shares, as a string, from 1 to 9999999.")
+    let amount: Intent["amount"]
+    if (raw.notional !== undefined) {
+        if (raw.quantity !== undefined || typeof raw.notional !== "string" || !USD_AMOUNT.test(raw.notional)) {
+            return invalid("notional", "Enter a USD amount of at least $1 with two decimal places, without a share quantity.")
+        }
+        amount = { kind: "dollars", value: raw.notional }
+    } else {
+        if (typeof raw.quantity !== "string" || !WHOLE_SHARES.test(raw.quantity)) {
+            return invalid("quantity", "Quantity must be a whole number of shares, as a string, from 1 to 9999999.")
+        }
+        amount = { kind: "shares", value: raw.quantity }
     }
     if (typeof raw.clientOrderId !== "string" || !CLIENT_ORDER_ID.test(raw.clientOrderId)) {
         return invalid("clientOrderId", "clientOrderId must be 8–64 characters of letters, digits, '.', '_', ':' or '-'.")
     }
-    return { accountId: raw.accountId, symbol, side: raw.side, qty: raw.quantity, clientOrderId: raw.clientOrderId }
+    return { accountId: raw.accountId, symbol, side: raw.side, amount, clientOrderId: raw.clientOrderId }
+}
+
+// The existing amount column is text. Untagged values are legacy share
+// quantities; the prefix records dollars without a storage migration.
+function storedAmount(amount: Intent["amount"]): string {
+    return amount.kind === "shares" ? amount.value : "USD:" + amount.value
+}
+
+function readAmount(stored: string): Intent["amount"] | null {
+    if (WHOLE_SHARES.test(stored)) return { kind: "shares", value: stored }
+    if (stored.startsWith("USD:") && USD_AMOUNT.test(stored.slice(4))) {
+        return { kind: "dollars", value: stored.slice(4) }
+    }
+    return null
 }
 
 function payloadHash(i: Intent): string {
-    return sha256Hex(JSON.stringify(["v1", i.accountId, i.symbol, i.side, i.qty, "market", "day"]))
+    return sha256Hex(JSON.stringify(["v1", i.accountId, i.symbol, i.side, storedAmount(i.amount), "market", "day"]))
 }
 
-function matches(order: Order, i: Pick<Intent, "symbol" | "side" | "qty" | "clientOrderId">): boolean {
-    return order.clientOrderId === i.clientOrderId && order.symbol === i.symbol && order.side === i.side
-        && order.type === "market" && order.timeInForce === "day" && order.notional === null
-        && order.quantity !== null && compareDecimal(order.quantity, i.qty) === 0
+function matches(order: Order, i: Intent): boolean {
+    if (order.clientOrderId !== i.clientOrderId || order.symbol !== i.symbol || order.side !== i.side
+        || order.type !== "market" || order.timeInForce !== "day") return false
+    return i.amount.kind === "dollars"
+        ? order.notional !== null && compareDecimal(order.notional, i.amount.value) === 0
+        : order.notional === null && order.quantity !== null && compareDecimal(order.quantity, i.amount.value) === 0
+}
+
+/** The provider ultimately checks the fill, including changes after our read. */
+function coversNotional(quantity: string, price: string, dollars: string): boolean {
+    if (compareDecimal(price, "0") <= 0 || compareDecimal(quantity, "0") <= 0) return false
+    const scaled = (value: string, scale: number) => {
+        const [whole, fraction = ""] = value.split(".")
+        return BigInt(whole + fraction.padEnd(scale, "0"))
+    }
+    return scaled(quantity, 20) * scaled(price, 20) >= scaled(dollars, 40)
 }
 
 function lookupPath(clientOrderId: string): string {
@@ -151,6 +187,10 @@ async function precheck(deps: AlpacaDeps, userId: string, ready: ReadyConnection
         return failure(422, "asset_not_supported", `${i.symbol} isn't a tradable US-listed stock or ETF.`, { field: "symbol" })
     }
 
+    if (i.amount.kind === "dollars" && (account.currency !== "USD" || asset.fractionable !== true)) {
+        return failure(422, "dollar_orders_unavailable", "This Paper account and symbol do not support dollar orders.")
+    }
+
     if (i.side === "sell") {
         const configResult = await call("/v2/account/configurations")
         if (await authFailed(configResult)) return RECONNECT_REQUIRED("paper")
@@ -166,8 +206,12 @@ async function precheck(deps: AlpacaDeps, userId: string, ready: ReadyConnection
         if (positionResult.kind === "http" && positionResult.status === 404) return insufficient()
         const position = positionResult.kind === "ok" ? parsePosition(positionResult.body) : null
         if (!position) return PROVIDER_UNAVAILABLE()
-        if (position.side !== "long" || position.quantityAvailable === null
-            || compareDecimal(position.quantityAvailable, i.qty) < 0) return insufficient()
+        if (position.symbol !== i.symbol || position.side !== "long" || position.quantityAvailable === null) return insufficient()
+        if (i.amount.kind === "shares") {
+            if (compareDecimal(position.quantityAvailable, i.amount.value) < 0) return insufficient()
+        } else if (!position.currentPrice || !coversNotional(position.quantityAvailable, position.currentPrice, i.amount.value)) {
+            return insufficient()
+        }
     }
     return null
 }
@@ -190,7 +234,7 @@ async function submit(deps: AlpacaDeps, userId: string, ready: ReadyConnection, 
     }
     const result = await alpacaRequest(deps.fetch, "paper", "POST", "/v2/orders", ready.auth, {
         symbol: i.symbol,
-        qty: i.qty,
+        ...(i.amount.kind === "shares" ? { qty: i.amount.value } : { notional: i.amount.value }),
         side: i.side,
         type: "market",
         time_in_force: "day",
@@ -255,13 +299,13 @@ async function reconcile(deps: AlpacaDeps, userId: string, ready: ReadyConnectio
 function claimInput(userId: string, ready: ReadyConnection, i: Intent) {
     return {
         userId, connectionAttemptId: ready.connection.attemptId, accountId: i.accountId,
-        clientOrderId: i.clientOrderId, symbol: i.symbol, side: i.side, qty: i.qty, payloadHash: payloadHash(i),
+        clientOrderId: i.clientOrderId, symbol: i.symbol, side: i.side, qty: storedAmount(i.amount), payloadHash: payloadHash(i),
     }
 }
 
 /**
  * POST /api/alpaca/paper/orders
- *   {accountId, symbol, side: "buy"|"sell", quantity: "<whole shares>", clientOrderId, type?: "market", timeInForce?: "day"}
+ *   {accountId, symbol, side: "buy"|"sell", quantity: "<whole shares>" OR notional: "<USD dollars>", clientOrderId, type?: "market", timeInForce?: "day"}
  *   201 {environment: "paper", accountId, order, replayed: false}   placed now
  *   200 {environment: "paper", accountId, order, replayed: true}    already placed by an earlier identical request
  *   202 {error: "order_status_unknown", state: "unknown", clientOrderId, retryable: true}
@@ -276,6 +320,9 @@ export async function placePaperOrder(req: Request, deps: AlpacaDeps): Promise<R
     try { body = await req.json() } catch { body = null }
     const intent = parseIntent(body)
     if (intent instanceof Response) return intent
+    if (intent.amount.kind === "dollars" && userId !== deps.paperTestOwner) {
+        return failure(422, "dollar_orders_unavailable", "Dollar orders are available on the owner Paper Preview only.")
+    }
 
     const ready = await readyConnection(deps, userId, "paper")
     if (ready instanceof Response) return ready
@@ -358,7 +405,9 @@ export async function getPaperOrder(req: Request, deps: AlpacaDeps, clientOrderI
         return STORE_UNAVAILABLE()
     }
     if (!row) return failure(404, "order_not_found", "No such order.")
-    const intent: Intent = { accountId: row.accountId, symbol: row.symbol, side: row.side, qty: row.qty, clientOrderId }
+    const amount = readAmount(row.qty)
+    if (!amount) return STORE_UNAVAILABLE()
+    const intent: Intent = { accountId: row.accountId, symbol: row.symbol, side: row.side, amount, clientOrderId }
     const found = await lookup(deps, ready.auth, clientOrderId)
     const base = { environment: "paper", accountId: row.accountId, clientOrderId }
     if (found.kind === "found") {

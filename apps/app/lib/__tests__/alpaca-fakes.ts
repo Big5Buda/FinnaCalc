@@ -210,7 +210,7 @@ export class FakeAlpaca {
     tokens = new Map<string, FakeAccount>()
     revoked = new Set<string>()
     assets = new Map<string, Record<string, unknown>>([
-        ["AAPL", { symbol: "AAPL", class: "us_equity", exchange: "NASDAQ", status: "active", tradable: true }],
+        ["AAPL", { symbol: "AAPL", class: "us_equity", exchange: "NASDAQ", status: "active", tradable: true, fractionable: true }],
         ["SPY", { symbol: "SPY", class: "us_equity", exchange: "ARCA", status: "active", tradable: true }],
         ["GRAYX", { symbol: "GRAYX", class: "us_equity", exchange: "OTC", status: "active", tradable: true }],
         ["DEAD", { symbol: "DEAD", class: "us_equity", exchange: "NYSE", status: "inactive", tradable: false }],
@@ -293,7 +293,7 @@ export class FakeAlpaca {
             if (mode === "reject_403") return Response.json({ message: "insufficient buying power" }, { status: 403 })
             const order = {
                 id: `ord_${++this.orderSeq}`, client_order_id: body.client_order_id, symbol: body.symbol, side: body.side,
-                type: body.type, order_type: body.type, time_in_force: body.time_in_force, qty: body.qty, notional: null,
+                type: body.type, order_type: body.type, time_in_force: body.time_in_force, qty: body.qty ?? null, notional: body.notional ?? null,
                 filled_qty: "0", filled_avg_price: null, status: "accepted", submitted_at: "2026-12-15T15:00:01Z",
             }
             acct.orders.push(order)

@@ -111,6 +111,47 @@ describe("paper order validation", () => {
     })
 })
 
+describe("owner Paper dollar orders", () => {
+    it("blocks dollar sizing outside the owner preview and rejects ambiguous amounts", async () => {
+        const ctx = await linkedPaper()
+        const dollar = order(ctx, { quantity: undefined, notional: "20.01" })
+        expect((await place(ctx, dollar)).body.error).toBe("dollar_orders_unavailable")
+        ctx.deps.paperTestOwner = "u1"
+        for (const notional of ["0.99", "1.001", "1e3", "-10.00", "10000000.00"]) {
+            expect((await place(ctx, { ...dollar, notional })).body.field).toBe("notional")
+        }
+        expect((await place(ctx, { ...dollar, quantity: "2" })).body.field).toBe("notional")
+        expect(posts(ctx)).toHaveLength(0)
+    })
+
+    it("records and reconciles the exact reviewed dollar amount without sending a share quantity", async () => {
+        const ctx = await linkedPaper()
+        ctx.deps.paperTestOwner = "u1"
+        ctx.alpaca.postMode = "network_after_landing"
+        const dollar = order(ctx, { quantity: undefined, notional: "20.01" })
+        await place(ctx, dollar)
+        const lookup = await getPaperOrder(request("GET", "/lookup", "u1"), ctx.deps, dollar.clientOrderId)
+        expect(await lookup.json()).toMatchObject({ state: "submitted", order: { notional: "20.01" } })
+        expect((await place(ctx, dollar)).status).toBe(200)
+        expect((await place(ctx, order(ctx, { quantity: "20" }))).status).toBe(409)
+        expect(posts(ctx)).toHaveLength(1)
+        const posted = JSON.parse(posts(ctx)[0].body!)
+        expect(posted.notional).toBe("20.01")
+        expect(posted).not.toHaveProperty("qty")
+    })
+
+    it("validates dollar asset eligibility and available long value before selling", async () => {
+        const ctx = await linkedPaper({ positions: [{ symbol: "AAPL", qty: "5", qty_available: "1.25", side: "long", current_price: "8.008" }] })
+        ctx.deps.paperTestOwner = "u1"
+        const sell = { side: "sell", quantity: undefined, notional: "10.01" }
+        expect((await place(ctx, order(ctx, { ...sell, symbol: "SPY" }))).body.error).toBe("dollar_orders_unavailable")
+        expect((await place(ctx, order(ctx, { ...sell, notional: "10.02" }))).body.error).toBe("insufficient_position")
+        expect(posts(ctx)).toHaveLength(0)
+        expect((await place(ctx, order(ctx, sell))).status).toBe(201)
+        expect(posts(ctx)).toHaveLength(1)
+    })
+})
+
 describe("paper order idempotency and ambiguity", () => {
     it("a duplicate retry never places twice", async () => {
         const ctx = await linkedPaper()
