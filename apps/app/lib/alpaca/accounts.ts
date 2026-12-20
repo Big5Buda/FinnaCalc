@@ -1,16 +1,25 @@
-import { ALPACA_ENVIRONMENTS, type AlpacaEnvironment } from "./config"
+import { ALPACA_ENVIRONMENTS, DIRECT_PAPER_CREDENTIAL, type AlpacaEnvironment } from "./config"
 import { decryptSecret, tokenPurpose } from "./crypto"
 import {
     json, NOT_AUTHENTICATED, NOT_CONFIGURED, NOT_LINKED, PROVIDER_UNAVAILABLE,
     RECONNECT_REQUIRED, STORE_UNAVAILABLE, type AlpacaDeps,
 } from "./deps"
-import { alpacaRequest, type AlpacaResult } from "./http"
+import { alpacaRequest, type AlpacaRequestAuth, type AlpacaResult } from "./http"
 import { parseAccount, parseNoShorting, parsePositions, type ProviderAccount } from "./normalize"
 import type { ConnectionMark, StoredConnection } from "./store"
 
 export interface ReadyConnection {
     connection: StoredConnection
-    token: string
+    auth: AlpacaRequestAuth
+}
+
+function connectionAuth(deps: AlpacaDeps, userId: string, connection: StoredConnection): AlpacaRequestAuth | null {
+    if (connection.scope === DIRECT_PAPER_CREDENTIAL) {
+        return userId === deps.paperTestOwner && connection.environment === "paper"
+            && connection.accountId === deps.directPaper?.accountId && connection.tokenCiphertext === DIRECT_PAPER_CREDENTIAL
+            ? deps.directPaper : null
+    }
+    return decryptSecret(deps.config!.encryptionKey, tokenPurpose(userId, connection.environment), connection.tokenCiphertext)
 }
 
 /** Best effort: a failed bookkeeping write never fails the read it describes. */
@@ -39,12 +48,12 @@ export async function readyConnection(
     }
     const connection = connections.find((c) => c.environment === environment)
     if (!connection) return NOT_LINKED(environment)
-    const token = decryptSecret(deps.config!.encryptionKey, tokenPurpose(userId, environment), connection.tokenCiphertext)
-    if (!token) {
+    const auth = connectionAuth(deps, userId, connection)
+    if (!auth) {
         await markConnection(deps, userId, connection, { status: "reconnect_required", failureCode: "token_unreadable" })
         return RECONNECT_REQUIRED(environment)
     }
-    return { connection, token }
+    return { connection, auth }
 }
 
 type ConnectionState = "active" | "reconnect_required" | "unavailable"
@@ -104,15 +113,15 @@ function view(
 }
 
 async function accountFor(deps: AlpacaDeps, userId: string, connection: StoredConnection): Promise<AccountView> {
-    const token = decryptSecret(deps.config!.encryptionKey, tokenPurpose(userId, connection.environment), connection.tokenCiphertext)
-    if (!token) {
+    const auth = connectionAuth(deps, userId, connection)
+    if (!auth) {
         await markConnection(deps, userId, connection, { status: "reconnect_required", failureCode: "token_unreadable" })
         return view(connection, "reconnect_required", null, null, "token_unreadable", null)
     }
     const [accountResult, configResult] = await Promise.all([
-        alpacaRequest(deps.fetch, connection.environment, "GET", "/v2/account", token),
+        alpacaRequest(deps.fetch, connection.environment, "GET", "/v2/account", auth),
         connection.environment === "paper"
-            ? alpacaRequest(deps.fetch, "paper", "GET", "/v2/account/configurations", token)
+            ? alpacaRequest(deps.fetch, "paper", "GET", "/v2/account/configurations", auth)
             : Promise.resolve(null),
     ])
     if (isAuthFailure(accountResult)) {
@@ -170,7 +179,7 @@ export async function getPositions(req: Request, deps: AlpacaDeps, environment: 
     if (!userId) return NOT_AUTHENTICATED()
     const ready = await readyConnection(deps, userId, environment)
     if (ready instanceof Response) return ready
-    const result = await alpacaRequest(deps.fetch, environment, "GET", "/v2/positions", ready.token)
+    const result = await alpacaRequest(deps.fetch, environment, "GET", "/v2/positions", ready.auth)
     if (isAuthFailure(result)) {
         await markConnection(deps, userId, ready.connection, { status: "reconnect_required", failureCode: "unauthorized" })
         return RECONNECT_REQUIRED(environment)
@@ -206,7 +215,9 @@ export async function disconnect(req: Request, deps: AlpacaDeps, environment: Al
         environment,
         wasLinked,
         providerRevocation: "manual_required",
-        message: "FinnaCalc deleted its access to this Alpaca account. To also revoke the authorization at Alpaca, "
+        message: deps.directPaper && environment === "paper"
+            ? "FinnaCalc removed this Paper connection. Manage the Paper API key in your Alpaca dashboard."
+            : "FinnaCalc deleted its access to this Alpaca account. To also revoke the authorization at Alpaca, "
             + "sign in at app.alpaca.markets and remove FinnaCalc from the apps connected to your account.",
     })
 }

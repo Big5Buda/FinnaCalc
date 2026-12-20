@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto"
 import { verifiedAppUserId } from "@/lib/supabase-auth"
-import { isAlpacaPaperPreviewDestination, readAlpacaPaperPreview, type AlpacaConfig } from "./config"
+import { isAlpacaPaperPreviewDestination, readAlpacaPaperPreview, type AlpacaConfig, type DirectPaperCredential } from "./config"
 import { newOAuthState } from "./crypto"
 import type { FetchLike } from "./http"
 import { createSupabaseAlpacaStore, type AlpacaStore } from "./store"
@@ -9,6 +9,7 @@ import { createSupabaseAlpacaStore, type AlpacaStore } from "./store"
 export interface AlpacaDeps {
     config: AlpacaConfig | null
     paperTestOwner?: string
+    directPaper?: DirectPaperCredential | null
     store: AlpacaStore | null
     fetch: FetchLike
     verifyUser(req: Request): Promise<string | null>
@@ -21,6 +22,7 @@ export function defaultAlpacaDeps(req: Request): AlpacaDeps {
     return {
         config: preview?.config ?? null,
         paperTestOwner: preview?.storageOwnerId,
+        directPaper: preview?.directPaper,
         store: preview ? createSupabaseAlpacaStore({
             NEXT_PUBLIC_SUPABASE_URL: preview.storageURL,
             SUPABASE_SERVICE_ROLE_KEY: preview.storageKey,

@@ -1,6 +1,6 @@
 import {
     ALPACA_API_ORIGINS, ALPACA_TOKEN_URL,
-    type AlpacaConfig, type AlpacaEnvironment,
+    type AlpacaConfig, type AlpacaEnvironment, type DirectPaperCredential,
 } from "./config"
 
 /**
@@ -18,6 +18,7 @@ import {
  */
 
 export type FetchLike = (input: string, init: RequestInit) => Promise<Response>
+export type AlpacaRequestAuth = string | DirectPaperCredential
 
 export type AlpacaResult =
     | { kind: "ok"; status: number; body: unknown }
@@ -36,10 +37,13 @@ export async function alpacaRequest(
     environment: AlpacaEnvironment,
     method: "GET" | "POST",
     path: string,
-    token: string,
+    auth: AlpacaRequestAuth,
     body?: Record<string, unknown>,
 ): Promise<AlpacaResult> {
     if (environment === "live" && method !== "GET") throw new AlpacaLiveWriteForbidden()
+    if (environment !== "paper" && typeof auth !== "string") {
+        throw new Error("Direct Alpaca credentials are available only for Paper")
+    }
     if (method === "GET" && body !== undefined) throw new Error("GET requests carry no body.")
     const origin = ALPACA_API_ORIGINS[environment]
     if (!origin || !PATH.test(path) || path.includes("..") || path.includes("//")) {
@@ -53,7 +57,10 @@ export async function alpacaRequest(
         response = await fetchImpl(url.toString(), {
             method,
             headers: {
-                Authorization: `Bearer ${token}`,
+                ...(typeof auth === "string" ? { Authorization: `Bearer ${auth}` } : {
+                    "APCA-API-KEY-ID": auth.keyId,
+                    "APCA-API-SECRET-KEY": auth.secret,
+                }),
                 Accept: "application/json",
                 ...(body ? { "Content-Type": "application/json" } : {}),
             },

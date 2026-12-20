@@ -4,7 +4,7 @@ import {
     STORE_UNAVAILABLE, type AlpacaDeps,
 } from "./deps"
 import { isAuthFailure, markConnection, readyConnection, type ReadyConnection } from "./accounts"
-import { alpacaRequest, type AlpacaResult } from "./http"
+import { alpacaRequest, type AlpacaRequestAuth, type AlpacaResult } from "./http"
 import { compareDecimal, parseAccount, parseAsset, parseNoShorting, parseOrder, parsePosition, type Order } from "./normalize"
 import type { PaperOrderRow } from "./store"
 
@@ -83,8 +83,8 @@ function lookupPath(clientOrderId: string): string {
 
 type Lookup = { kind: "found"; order: Order } | { kind: "absent" } | { kind: "unauthorized" } | { kind: "unknown" }
 
-async function lookup(deps: AlpacaDeps, token: string, clientOrderId: string): Promise<Lookup> {
-    const result = await alpacaRequest(deps.fetch, "paper", "GET", lookupPath(clientOrderId), token)
+async function lookup(deps: AlpacaDeps, auth: AlpacaRequestAuth, clientOrderId: string): Promise<Lookup> {
+    const result = await alpacaRequest(deps.fetch, "paper", "GET", lookupPath(clientOrderId), auth)
     if (result.kind === "ok") {
         const order = parseOrder(result.body)
         return order ? { kind: "found", order } : { kind: "unknown" }
@@ -119,7 +119,7 @@ async function record(deps: AlpacaDeps, userId: string, i: Intent, update: Param
 
 /** Server-side checks before any new submission. */
 async function precheck(deps: AlpacaDeps, userId: string, ready: ReadyConnection, i: Intent): Promise<Response | null> {
-    const call = (path: string) => alpacaRequest(deps.fetch, "paper", "GET", path, ready.token)
+    const call = (path: string) => alpacaRequest(deps.fetch, "paper", "GET", path, ready.auth)
     const authFailed = async (result: AlpacaResult) => {
         if (!isAuthFailure(result)) return false
         await markConnection(deps, userId, ready.connection, { status: "reconnect_required", failureCode: "unauthorized" })
@@ -188,7 +188,7 @@ async function submit(deps: AlpacaDeps, userId: string, ready: ReadyConnection, 
         await record(deps, userId, i, { state: "rejected", failureCode: "connection_changed" })
         return CONNECTION_CHANGED()
     }
-    const result = await alpacaRequest(deps.fetch, "paper", "POST", "/v2/orders", ready.token, {
+    const result = await alpacaRequest(deps.fetch, "paper", "POST", "/v2/orders", ready.auth, {
         symbol: i.symbol,
         qty: i.qty,
         side: i.side,
@@ -210,7 +210,7 @@ async function submit(deps: AlpacaDeps, userId: string, ready: ReadyConnection, 
         return RECONNECT_REQUIRED("paper")
     }
     // Anything else is ambiguous until Alpaca's own record says otherwise.
-    const found = await lookup(deps, ready.token, i.clientOrderId)
+    const found = await lookup(deps, ready.auth, i.clientOrderId)
     if (found.kind === "found") {
         if (!matches(found.order, i)) {
             await record(deps, userId, i, { state: "conflict", providerOrderId: found.order.id, providerStatus: found.order.status, failureCode: "payload_mismatch" })
@@ -230,7 +230,7 @@ async function submit(deps: AlpacaDeps, userId: string, ready: ReadyConnection, 
 
 /** A known clientOrderId: Alpaca's record decides. Never POSTs. */
 async function reconcile(deps: AlpacaDeps, userId: string, ready: ReadyConnection, i: Intent, row: Pick<PaperOrderRow, "state" | "failureCode">): Promise<Response> {
-    const found = await lookup(deps, ready.token, i.clientOrderId)
+    const found = await lookup(deps, ready.auth, i.clientOrderId)
     if (found.kind === "found") {
         if (!matches(found.order, i)) {
             await record(deps, userId, i, { state: "conflict", providerOrderId: found.order.id, providerStatus: found.order.status, failureCode: "payload_mismatch" })
@@ -325,7 +325,7 @@ export async function listPaperOrders(req: Request, deps: AlpacaDeps): Promise<R
     if (!userId) return NOT_AUTHENTICATED()
     const ready = await readyConnection(deps, userId, "paper")
     if (ready instanceof Response) return ready
-    const result = await alpacaRequest(deps.fetch, "paper", "GET", "/v2/orders?status=all&limit=100&direction=desc", ready.token)
+    const result = await alpacaRequest(deps.fetch, "paper", "GET", "/v2/orders?status=all&limit=100&direction=desc", ready.auth)
     if (isAuthFailure(result)) {
         await markConnection(deps, userId, ready.connection, { status: "reconnect_required", failureCode: "unauthorized" })
         return RECONNECT_REQUIRED("paper")
@@ -359,7 +359,7 @@ export async function getPaperOrder(req: Request, deps: AlpacaDeps, clientOrderI
     }
     if (!row) return failure(404, "order_not_found", "No such order.")
     const intent: Intent = { accountId: row.accountId, symbol: row.symbol, side: row.side, qty: row.qty, clientOrderId }
-    const found = await lookup(deps, ready.token, clientOrderId)
+    const found = await lookup(deps, ready.auth, clientOrderId)
     const base = { environment: "paper", accountId: row.accountId, clientOrderId }
     if (found.kind === "found") {
         if (!matches(found.order, intent)) {

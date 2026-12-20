@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest"
-import { ALPACA_PAPER_TEST_BRANCH, isAlpacaPaperPreviewDestination, readAlpacaPaperPreview } from "../alpaca/config"
+import { ALPACA_PAPER_TEST_BRANCH, DIRECT_PAPER_CREDENTIAL, isAlpacaPaperPreviewDestination, readAlpacaPaperPreview } from "../alpaca/config"
 import { startConnect } from "../alpaca/connect"
-import { getAccounts } from "../alpaca/accounts"
+import { getAccounts, readyConnection } from "../alpaca/accounts"
+import { alpacaRequest } from "../alpaca/http"
 import { FakeAlpaca, MemoryAlpacaStore, makeDeps, request } from "./alpaca-fakes"
 
 const branchHost = "finnacalc-app-git-codex-alpaca-paper-testing-felipe-project.vercel.app"
@@ -46,5 +47,37 @@ describe("owner-only Alpaca paper preview", () => {
         expect(isAlpacaPaperPreviewDestination("https://api.alpaca.markets/v2/orders", "POST")).toBe(false)
         expect(isAlpacaPaperPreviewDestination("https://api.alpaca.markets/v2/account", "GET")).toBe(false)
         expect(isAlpacaPaperPreviewDestination("https://data.alpaca.markets/v2/stocks/snapshots", "GET")).toBe(false)
+    })
+
+    it("uses direct credentials only for the pinned owner and paper connection", async () => {
+        const store = new MemoryAlpacaStore()
+        store.connections.set(`${owner}:paper`, {
+            userId: owner, environment: "paper", attemptId: owner, attemptCreatedAt: 0,
+            accountId: "paper-account", accountNumber: null, scope: DIRECT_PAPER_CREDENTIAL,
+            tokenCiphertext: DIRECT_PAPER_CREDENTIAL, status: "active", lastFailureCode: null,
+            lastFailureAt: null, lastVerifiedAt: null, connectedAt: new Date(0).toISOString(),
+        })
+        const directPaper = { accountId: "paper-account", keyId: "paper-test-key", secret: "paper-test-secret" }
+        const deps = makeDeps(store, new FakeAlpaca(), { paperTestOwner: owner, directPaper })
+        expect(await readyConnection(deps, owner, "paper")).toMatchObject({ auth: directPaper })
+        expect(await readyConnection({ ...deps, directPaper: { ...directPaper, accountId: "other-account" } }, owner, "paper"))
+            .toMatchObject({ status: 409 })
+        expect(await readyConnection({ ...deps, paperTestOwner: undefined }, owner, "paper")).toMatchObject({ status: 409 })
+    })
+
+    it("sends direct credentials only to the fixed Paper API and refuses redirects", async () => {
+        const credential = { accountId: owner, keyId: "paper-test-key", secret: "paper-test-secret" }
+        const send = async (input: string, init: RequestInit) => {
+            expect(input).toBe("https://paper-api.alpaca.markets/v2/positions")
+            const sent = new Headers(init.headers)
+            expect(sent.get("Authorization")).toBeNull()
+            expect(sent.get("APCA-API-KEY-ID")).toBe(credential.keyId)
+            expect(sent.get("APCA-API-SECRET-KEY")).toBe(credential.secret)
+            expect(init.redirect).toBe("error")
+            return Response.json([])
+        }
+        expect((await alpacaRequest(send, "paper", "GET", "/v2/positions", credential)).kind).toBe("ok")
+        await expect(alpacaRequest(send, "live", "GET", "/v2/positions", credential)).rejects.toThrow()
+        await expect(alpacaRequest(send, "paper", "GET", "//data.alpaca.markets/v2/stocks", credential)).rejects.toThrow()
     })
 })

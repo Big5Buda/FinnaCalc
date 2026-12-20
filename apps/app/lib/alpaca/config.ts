@@ -75,7 +75,27 @@ function validRedirectUri(value: string): boolean {
 
 
 export const ALPACA_PAPER_TEST_BRANCH = "codex/alpaca-paper-testing"
+export const DIRECT_PAPER_CREDENTIAL = "paper-api-key"
+export interface DirectPaperCredential {
+    accountId: string
+    keyId: string
+    secret: string
+}
+
 const TEST_OWNER_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+function readDirectPaperCredential(value: string | undefined): DirectPaperCredential | null {
+    if (!value) return null
+    try {
+        const { accountId, keyId, secret } = JSON.parse(value)
+        if (typeof accountId !== "string" || !TEST_OWNER_ID.test(accountId)
+            || typeof keyId !== "string" || !/^[A-Za-z0-9_-]{10,128}$/.test(keyId)
+            || typeof secret !== "string" || !/^[A-Za-z0-9_+/=-]{16,256}$/.test(secret)) return null
+        return { accountId, keyId, secret }
+    } catch {
+        return null
+    }
+}
 
 export function readAlpacaPaperPreview(requestURL: string, env: Record<string, string | undefined> = process.env) {
     if (env.VERCEL_ENV !== "preview" || env.VERCEL_GIT_COMMIT_REF !== ALPACA_PAPER_TEST_BRANCH
@@ -101,7 +121,8 @@ export function readAlpacaPaperPreview(requestURL: string, env: Record<string, s
     const permittedOrigins = [`https://${branchHost}`, "https://alpaca-paper-test.finnacalc.com"]
     if (!config || !permittedOrigins.includes(origin)
         || config.redirectUri !== origin + ALPACA_CALLBACK_PATH) return null
-    return { ownerId, config, storageOwnerId, storageURL, storageKey }
+    const directPaper = readDirectPaperCredential(env.ALPACA_PAPER_TEST_DIRECT_CREDENTIAL)
+    return { ownerId, config, storageOwnerId, storageURL, storageKey, directPaper }
 }
 
 export function isAlpacaPaperPreviewDestination(input: string, method: string | undefined): boolean {

@@ -47,3 +47,20 @@ tax figures are outside this preview's Analysis.
 
 Run the Alpaca Vitest suites and the disposable database fixture
 `apps/app/supabase/tests/alpaca-connections.mjs` before deploying.
+
+## Direct Paper connection for the private owner preview
+
+If OAuth is unavailable, the preview can also use credentials from the owner's
+existing Paper account. Verify the key pair against the Paper `/v2/account`
+and `/v2/positions` endpoints first. Save a write-only JSON object with
+`accountId`, `keyId`, and `secret` as
+`ALPACA_PAPER_TEST_DIRECT_CREDENTIAL` on the designated Preview branch only.
+Use the account ID returned by Paper.
+
+In the isolated Supabase project, provision a Paper connection for the
+storage-only owner using that account ID and a new attempt UUID. Set both
+`scope` and `token_ciphertext` to the literal `paper-api-key`. This marker is
+not a credential. Do not overwrite an existing connection. The normal
+account, position, and confirmed order routes then use the verified Paper
+connection. Disconnecting removes its database row. To revoke provider
+access, remove the preview variable and revoke or rotate the key in Alpaca.
