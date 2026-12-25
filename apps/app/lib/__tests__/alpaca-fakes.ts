@@ -294,6 +294,7 @@ export class FakeAlpaca {
             const order = {
                 id: `ord_${++this.orderSeq}`, client_order_id: body.client_order_id, symbol: body.symbol, side: body.side,
                 type: body.type, order_type: body.type, time_in_force: body.time_in_force, qty: body.qty ?? null, notional: body.notional ?? null,
+                limit_price: body.limit_price ?? null,
                 filled_qty: "0", filled_avg_price: null, status: "accepted", submitted_at: "2026-12-15T15:00:01Z",
             }
             acct.orders.push(order)

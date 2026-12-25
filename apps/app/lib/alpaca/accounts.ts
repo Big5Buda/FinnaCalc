@@ -75,6 +75,7 @@ interface AccountView {
     patternDayTrader: boolean | null
     noShorting: boolean | null
     canPlaceOrders: boolean
+    supportsLimitOrders: boolean
     linkedAt: string
     lastVerifiedAt: string | null
     failure: { code: string; at: string | null } | null
@@ -82,7 +83,7 @@ interface AccountView {
 
 function view(
     connection: StoredConnection, state: ConnectionState, account: ProviderAccount | null,
-    noShorting: boolean | null, failureCode: string | null, verifiedAt: string | null,
+    noShorting: boolean | null, failureCode: string | null, verifiedAt: string | null, isPaperOwner = false,
 ): AccountView {
     const environment = connection.environment
     const live = account && state === "active" ? account : null
@@ -104,6 +105,7 @@ function view(
         noShorting: environment === "paper" && live ? noShorting : null,
         canPlaceOrders: environment === "paper" && !!live && live.status === "ACTIVE"
             && live.tradingBlocked === false && live.accountBlocked === false && live.tradeSuspendedByUser === false,
+        supportsLimitOrders: environment === "paper" && isPaperOwner && !!live,
         linkedAt: connection.connectedAt,
         lastVerifiedAt: verifiedAt ?? connection.lastVerifiedAt,
         failure: failureCode ? { code: failureCode, at: new Date().toISOString() }
@@ -139,7 +141,7 @@ async function accountFor(deps: AlpacaDeps, userId: string, connection: StoredCo
     }
     await markConnection(deps, userId, connection, { status: "active", failureCode: null, verified: true })
     const noShorting = configResult?.kind === "ok" ? parseNoShorting(configResult.body) : null
-    return view(connection, "active", account, noShorting, null, new Date().toISOString())
+    return view(connection, "active", account, noShorting, null, new Date().toISOString(), userId === deps.paperTestOwner)
 }
 
 /**

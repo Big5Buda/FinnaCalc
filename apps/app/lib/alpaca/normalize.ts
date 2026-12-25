@@ -113,6 +113,7 @@ export interface Order {
     side: string | null
     type: string | null
     timeInForce: string | null
+    limitPrice: string | null
     quantity: string | null
     notional: string | null
     filledQuantity: string | null
@@ -139,6 +140,7 @@ export function parseOrder(body: unknown): Order | null {
         side: text(raw.side, 16),
         type: text(raw.type ?? raw.order_type, 32),
         timeInForce: text(raw.time_in_force, 16),
+        limitPrice: decimalString(raw.limit_price),
         quantity: decimalString(raw.qty),
         notional: decimalString(raw.notional),
         filledQuantity: decimalString(raw.filled_qty),

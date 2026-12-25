@@ -51,7 +51,7 @@ describe("paper order validation", () => {
         const cases: Array<[Record<string, unknown>, string]> = [
             [{ quantity: "1.5" }, "quantity"], [{ quantity: "0" }, "quantity"], [{ quantity: 2 }, "quantity"],
             [{ quantity: "-1" }, "quantity"], [{ side: "short" }, "side"], [{ symbol: "BTC/USD" }, "symbol"],
-            [{ type: "limit" }, "type"], [{ timeInForce: "gtc" }, "timeInForce"], [{ environment: "live" }, "environment"],
+            [{ type: "stop" }, "type"], [{ type: "limit" }, "limitPrice"], [{ timeInForce: "gtc" }, "timeInForce"], [{ environment: "live" }, "environment"],
             [{ clientOrderId: "short" }, "clientOrderId"], [{ notional: "100" }, "notional"], [{ accountId: "" }, "accountId"],
         ]
         for (const [override, field] of cases) {
@@ -149,6 +149,34 @@ describe("owner Paper dollar orders", () => {
         expect(posts(ctx)).toHaveLength(0)
         expect((await place(ctx, order(ctx, sell))).status).toBe(201)
         expect(posts(ctx)).toHaveLength(1)
+    })
+})
+
+describe("owner Paper limit orders", () => {
+    it("only accepts whole-share limit orders with a valid tick size in the owner preview", async () => {
+        const ctx = await linkedPaper()
+        expect((await place(ctx, order(ctx, { type: "limit", limitPrice: "201.25" }))).body.error).toBe("limit_orders_unavailable")
+        ctx.deps.paperTestOwner = "u1"
+        for (const limitPrice of ["0", "-0.01", "201.001", "0.00001", "1e2", "1.00\n"]) {
+            expect((await place(ctx, order(ctx, { type: "limit", limitPrice }))).body.field).toBe("limitPrice")
+        }
+        expect((await place(ctx, order(ctx, { type: "limit", limitPrice: "1", quantity: undefined, notional: "20.00" }))).body.field).toBe("notional")
+        expect((await place(ctx, order(ctx, { limitPrice: "1" }))).body.field).toBe("limitPrice")
+        expect(posts(ctx)).toHaveLength(0)
+    })
+
+    it("reconciles an ambiguous limit submission without posting twice or accepting a different price", async () => {
+        const ctx = await linkedPaper()
+        ctx.deps.paperTestOwner = "u1"
+        ctx.alpaca.postMode = "network_after_landing"
+        const limit = order(ctx, { type: "limit", limitPrice: "201.25" })
+        await place(ctx, limit)
+        const lookup = await getPaperOrder(request("GET", "/lookup", "u1"), ctx.deps, limit.clientOrderId)
+        expect(await lookup.json()).toMatchObject({ state: "submitted", order: { type: "limit", limitPrice: "201.25" } })
+        expect((await place(ctx, limit)).status).toBe(200)
+        expect((await place(ctx, { ...limit, limitPrice: "201.26" })).status).toBe(409)
+        expect(posts(ctx)).toHaveLength(1)
+        expect(JSON.parse(posts(ctx)[0].body!)).toMatchObject({ type: "limit", limit_price: "201.25", qty: "2", time_in_force: "day" })
     })
 })
 

@@ -12,7 +12,7 @@ import type { PaperOrderRow } from "./store"
  * Paper orders. Every provider call in this file names the "paper"
  * environment literally; there is no live order path anywhere.
  *
- * MVP: US-listed equities and ETFs, market orders, time in force DAY, whole
+ * MVP: US-listed equities and ETFs, market and whole-share limit orders, time in force DAY, whole
  * shares, long only. A sell must be covered by the long position's available
  * quantity AND the paper account must have Alpaca's broker-side `no_shorting`
  * configuration on, so a race between two sells can never open a short.
@@ -28,10 +28,11 @@ import type { PaperOrderRow } from "./store"
 
 const SYMBOL = /^[A-Z]{1,5}(?:\.[A-Z]{1,2})?$/
 const WHOLE_SHARES = /^[1-9][0-9]{0,6}$/
+const LIMIT_PRICE = /^(?:0|[1-9][0-9]{0,6})(?:\.[0-9]{1,4})?$/
 const USD_AMOUNT = /^[1-9][0-9]{0,6}\.[0-9]{2}$/
 const CLIENT_ORDER_ID = /^[A-Za-z0-9._:-]{8,64}$/
 const LISTED_EXCHANGES = new Set(["NYSE", "NASDAQ", "ARCA", "NYSEARCA", "AMEX", "BATS"])
-const ALLOWED_FIELDS = new Set(["accountId", "symbol", "side", "quantity", "notional", "clientOrderId", "type", "timeInForce", "environment"])
+const ALLOWED_FIELDS = new Set(["accountId", "symbol", "side", "quantity", "notional", "clientOrderId", "type", "timeInForce", "environment", "limitPrice"])
 
 interface Intent {
     accountId: string
@@ -39,6 +40,8 @@ interface Intent {
     side: "buy" | "sell"
     amount: { kind: "shares" | "dollars"; value: string }
     clientOrderId: string
+    type: "market" | "limit"
+    limitPrice: string | null
 }
 
 function invalid(field: string, message: string): Response {
@@ -51,7 +54,11 @@ function parseIntent(body: unknown): Intent | Response {
     const unknown = Object.keys(raw).find((k) => !ALLOWED_FIELDS.has(k))
     if (unknown) return invalid(unknown, `Unsupported field: ${unknown}.`)
     if (raw.environment !== undefined && raw.environment !== "paper") return invalid("environment", "Orders are paper only.")
-    if (raw.type !== undefined && raw.type !== "market") return invalid("type", "Only market orders are supported.")
+    const type = raw.type === undefined ? "market" : raw.type
+    if (type !== "market" && type !== "limit") return invalid("type", "Choose Market or Limit.")
+    const limitPrice = canonicalLimit(raw.limitPrice)
+    if (type === "limit" && limitPrice === null) return invalid("limitPrice", "Enter a valid positive limit price.")
+    if (type === "market" && raw.limitPrice !== undefined) return invalid("limitPrice", "Market orders cannot include a limit price.")
     if (raw.timeInForce !== undefined && raw.timeInForce !== "day") return invalid("timeInForce", "Only DAY orders are supported.")
     if (typeof raw.accountId !== "string" || raw.accountId.length === 0 || raw.accountId.length > 128) {
         return invalid("accountId", "Confirm the paper account the order is for.")
@@ -61,6 +68,7 @@ function parseIntent(body: unknown): Intent | Response {
     if (raw.side !== "buy" && raw.side !== "sell") return invalid("side", "Side must be buy or sell.")
     let amount: Intent["amount"]
     if (raw.notional !== undefined) {
+        if (type === "limit") return invalid("notional", "Limit orders require a whole-share quantity.")
         if (raw.quantity !== undefined || typeof raw.notional !== "string" || !USD_AMOUNT.test(raw.notional)) {
             return invalid("notional", "Enter a USD amount of at least $1 with two decimal places, without a share quantity.")
         }
@@ -74,30 +82,47 @@ function parseIntent(body: unknown): Intent | Response {
     if (typeof raw.clientOrderId !== "string" || !CLIENT_ORDER_ID.test(raw.clientOrderId)) {
         return invalid("clientOrderId", "clientOrderId must be 8–64 characters of letters, digits, '.', '_', ':' or '-'.")
     }
-    return { accountId: raw.accountId, symbol, side: raw.side, amount, clientOrderId: raw.clientOrderId }
+    return { accountId: raw.accountId, symbol, side: raw.side, amount, clientOrderId: raw.clientOrderId, type, limitPrice }
 }
 
-// The existing amount column is text. Untagged values are legacy share
-// quantities; the prefix records dollars without a storage migration.
-function storedAmount(amount: Intent["amount"]): string {
-    return amount.kind === "shares" ? amount.value : "USD:" + amount.value
+function canonicalLimit(value: unknown): string | null {
+    if (typeof value !== "string" || !LIMIT_PRICE.test(value) || compareDecimal(value, "0") <= 0) return null
+    const [whole, fraction = ""] = value.split(".")
+    if (whole !== "0" && fraction.length > 2) return null
+    const trimmed = fraction.replace(/0+$/, "")
+    return trimmed ? whole + "." + trimmed : whole
 }
 
-function readAmount(stored: string): Intent["amount"] | null {
-    if (WHOLE_SHARES.test(stored)) return { kind: "shares", value: stored }
+// The existing text column also stores the limit for new orders. Keep the
+// legacy market representation and hash byte-for-byte for reconciliation.
+function storedAmount(i: Intent): string {
+    if (i.type === "limit") return "LIMIT:" + i.amount.value + ":" + i.limitPrice
+    return i.amount.kind === "shares" ? i.amount.value : "USD:" + i.amount.value
+}
+
+function readAmount(stored: string): Pick<Intent, "amount" | "type" | "limitPrice"> | null {
+    if (WHOLE_SHARES.test(stored)) return { amount: { kind: "shares", value: stored }, type: "market", limitPrice: null }
     if (stored.startsWith("USD:") && USD_AMOUNT.test(stored.slice(4))) {
-        return { kind: "dollars", value: stored.slice(4) }
+        return { amount: { kind: "dollars", value: stored.slice(4) }, type: "market", limitPrice: null }
+    }
+    const parts = stored.split(":")
+    const price = canonicalLimit(parts[2])
+    if (parts.length === 3 && parts[0] === "LIMIT" && WHOLE_SHARES.test(parts[1]) && price !== null) {
+        return { amount: { kind: "shares", value: parts[1] }, type: "limit", limitPrice: price }
     }
     return null
 }
 
 function payloadHash(i: Intent): string {
-    return sha256Hex(JSON.stringify(["v1", i.accountId, i.symbol, i.side, storedAmount(i.amount), "market", "day"]))
+    return sha256Hex(JSON.stringify(["v1", i.accountId, i.symbol, i.side, storedAmount(i), i.type, "day"]))
 }
 
 function matches(order: Order, i: Intent): boolean {
     if (order.clientOrderId !== i.clientOrderId || order.symbol !== i.symbol || order.side !== i.side
-        || order.type !== "market" || order.timeInForce !== "day") return false
+        || order.type !== i.type || order.timeInForce !== "day") return false
+    if (i.limitPrice !== null
+        ? order.limitPrice === null || compareDecimal(order.limitPrice, i.limitPrice) !== 0
+        : order.limitPrice !== null) return false
     return i.amount.kind === "dollars"
         ? order.notional !== null && compareDecimal(order.notional, i.amount.value) === 0
         : order.notional === null && order.quantity !== null && compareDecimal(order.quantity, i.amount.value) === 0
@@ -236,7 +261,8 @@ async function submit(deps: AlpacaDeps, userId: string, ready: ReadyConnection, 
         symbol: i.symbol,
         ...(i.amount.kind === "shares" ? { qty: i.amount.value } : { notional: i.amount.value }),
         side: i.side,
-        type: "market",
+        type: i.type,
+        ...(i.limitPrice === null ? {} : { limit_price: i.limitPrice }),
         time_in_force: "day",
         client_order_id: i.clientOrderId,
     })
@@ -299,13 +325,13 @@ async function reconcile(deps: AlpacaDeps, userId: string, ready: ReadyConnectio
 function claimInput(userId: string, ready: ReadyConnection, i: Intent) {
     return {
         userId, connectionAttemptId: ready.connection.attemptId, accountId: i.accountId,
-        clientOrderId: i.clientOrderId, symbol: i.symbol, side: i.side, qty: storedAmount(i.amount), payloadHash: payloadHash(i),
+        clientOrderId: i.clientOrderId, symbol: i.symbol, side: i.side, qty: storedAmount(i), payloadHash: payloadHash(i),
     }
 }
 
 /**
  * POST /api/alpaca/paper/orders
- *   {accountId, symbol, side: "buy"|"sell", quantity: "<whole shares>" OR notional: "<USD dollars>", clientOrderId, type?: "market", timeInForce?: "day"}
+ *   {accountId, symbol, side: "buy"|"sell", quantity: "<whole shares>" OR notional: "<USD dollars>", clientOrderId, type?: "market"|"limit", limitPrice?: "<USD per share>", timeInForce?: "day"}
  *   201 {environment: "paper", accountId, order, replayed: false}   placed now
  *   200 {environment: "paper", accountId, order, replayed: true}    already placed by an earlier identical request
  *   202 {error: "order_status_unknown", state: "unknown", clientOrderId, retryable: true}
@@ -320,6 +346,9 @@ export async function placePaperOrder(req: Request, deps: AlpacaDeps): Promise<R
     try { body = await req.json() } catch { body = null }
     const intent = parseIntent(body)
     if (intent instanceof Response) return intent
+    if (intent.type === "limit" && userId !== deps.paperTestOwner) {
+        return failure(422, "limit_orders_unavailable", "Limit orders are available on the owner Paper Preview only.")
+    }
     if (intent.amount.kind === "dollars" && userId !== deps.paperTestOwner) {
         return failure(422, "dollar_orders_unavailable", "Dollar orders are available on the owner Paper Preview only.")
     }
@@ -407,7 +436,7 @@ export async function getPaperOrder(req: Request, deps: AlpacaDeps, clientOrderI
     if (!row) return failure(404, "order_not_found", "No such order.")
     const amount = readAmount(row.qty)
     if (!amount) return STORE_UNAVAILABLE()
-    const intent: Intent = { accountId: row.accountId, symbol: row.symbol, side: row.side, amount, clientOrderId }
+    const intent: Intent = { accountId: row.accountId, symbol: row.symbol, side: row.side, ...amount, clientOrderId }
     const found = await lookup(deps, ready.auth, clientOrderId)
     const base = { environment: "paper", accountId: row.accountId, clientOrderId }
     if (found.kind === "found") {
