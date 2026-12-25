@@ -17,9 +17,8 @@ import { websiteReview } from "./lib/website-review"
  * the client's AuthProvider supplies the browser's signed-in context.
  * Forging the hint does not grant access to brokerage data.
  *
- * /api is kept out of the matcher entirely: every installed iOS build calls
- * those routes directly and unauthenticated through the www proxy, and
- * gating them bricks shipped apps.
+ * The public site keeps API calls outside the Investing sign-in redirect.
+ * The dedicated paper callback host serves only the owner test's API routes.
  */
 
 const GATED_PAGES = ["/investing"]
@@ -44,6 +43,16 @@ function isPublicInvestingResearch(pathname: string) {
 export function middleware(request: NextRequest) {
     const { pathname } = request.nextUrl
 
+    if (request.nextUrl.hostname === "alpaca-paper-test.finnacalc.com") {
+        const paperPreview = process.env.VERCEL_ENV === "preview"
+            && process.env.VERCEL_GIT_COMMIT_REF === "codex/alpaca-paper-testing"
+        const response = paperPreview && pathname.startsWith("/api/alpaca/")
+            ? NextResponse.next()
+            : new NextResponse(null, { status: 404 })
+        response.headers.set("X-Robots-Tag", "noindex, nofollow")
+        return response
+    }
+
     if (!GATED_PAGES.some((page) => pathname === page || pathname.startsWith(`${page}/`))) {
         return NextResponse.next()
     }
@@ -66,5 +75,8 @@ export const config = {
     // Everything except: API routes (iOS lifeline — must never redirect),
     // Next internals, and files with an extension (icons, images, fonts).
     // Investing also includes ticker symbols containing dots, such as BRK.B.
-    matcher: ["/investing/:path*", "/((?!api|_next|.*\\..*).*)"],
+    matcher: [
+        { source: "/:path*", has: [{ type: "host", value: "alpaca-paper-test.finnacalc.com" }] },
+        "/investing/:path*", "/((?!api|_next|.*\\..*).*)",
+    ],
 }
