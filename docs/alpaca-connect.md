@@ -2,8 +2,10 @@
 
 This branch tests connecting a single owner's existing Alpaca Paper account,
 manually confirmed simulated equity orders, and Portfolio Analysis from paper
-positions. It is excluded from commercial launch. Keep this PR out of the
-release merge and keep all test settings off Production and other branches.
+positions. The application code can be included in the release branches.
+The Alpaca connection and order routes are enabled exclusively in the
+owner-only Preview. Keep all test settings and credentials off Production
+and other branches.
 
 ## Setup
 
