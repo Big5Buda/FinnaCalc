@@ -111,6 +111,25 @@ describe("Paper portfolio equity history", () => {
         expect(fetch.mock.calls[2]?.[0]).toContain("before_order_id=order-99")
     })
 
+    it("pages account-wide transactions without filtering down to a holding", async () => {
+        const { fetch, deps } = fixture()
+        const orders = Array.from({ length: 100 }, (_, index) => ({
+            id: `account-order-${index}`, client_order_id: `client-${index}`,
+            symbol: index % 2 === 0 ? "AAPL" : "MSFT", status: "filled",
+        }))
+        fetch.mockResolvedValueOnce(Response.json(orders))
+            .mockResolvedValueOnce(Response.json([{ id: "older", client_order_id: "old-client", symbol: "SOLD", status: "filled" }]))
+        const path = "/api/alpaca/paper/orders?history=true"
+        const page = await listPaperOrders(request("GET", path, owner), deps)
+        const payload = await page.json()
+        expect(payload.nextCursor).toBe("account-order-99")
+        expect(new Set(payload.orders.map((order: {symbol: string}) => order.symbol))).toEqual(new Set(["AAPL", "MSFT"]))
+        const next = await listPaperOrders(request("GET", path + "&before=account-order-99", owner), deps)
+        expect(await next.json()).toMatchObject({ orders: [{ symbol: "SOLD" }], nextCursor: null })
+        expect(fetch.mock.calls[1]?.[0]).toContain("before_order_id=account-order-99")
+        expect(fetch.mock.calls.every(([url]) => !String(url).includes("symbols="))).toBe(true)
+    })
+
     it("rejects other owners, missing preview configuration, invalid ranges and missing connections before a provider read", async () => {
         const { store, fetch, deps } = fixture()
         expect((await getPaperPortfolioHistory(request("GET", route + "1M", "other"), deps)).status).toBe(401)

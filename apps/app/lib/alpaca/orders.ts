@@ -405,9 +405,10 @@ export async function listPaperOrders(req: Request, deps: AlpacaDeps): Promise<R
     const symbol = params.get("symbol")
     const before = params.get("before")
     const compact = params.get("recent") === "true"
+    const accountHistory = params.get("history") === "true"
     if ((symbol !== null && !/^[A-Z0-9]{1,16}(?:[./-][A-Z0-9]{1,15})?$/.test(symbol))
-        || (before !== null && (!symbol || !/^[A-Za-z0-9_-]{1,128}$/.test(before)))
-        || (compact && (!symbol || before !== null))) {
+        || (before !== null && ((!symbol && !accountHistory) || !/^[A-Za-z0-9_-]{1,128}$/.test(before)))
+        || (compact && (!symbol || before !== null || accountHistory))) {
         return failure(400, "invalid_filter", "Invalid transaction history filters.")
     }
     const limit = compact ? 3 : 100
@@ -421,9 +422,9 @@ export async function listPaperOrders(req: Request, deps: AlpacaDeps): Promise<R
     }
     if (result.kind !== "ok" || !Array.isArray(result.body)) return PROVIDER_UNAVAILABLE()
     const orders = result.body.map(parseOrder).filter((o): o is Order => o !== null)
-    if (!symbol) return json({ environment: "paper", accountId: ready.connection.accountId, orders })
+    if (!symbol && !accountHistory) return json({ environment: "paper", accountId: ready.connection.accountId, orders })
     if (result.body.length > limit || orders.length !== result.body.length
-        || orders.some((order) => order.id === before || order.symbol !== symbol)) return PROVIDER_UNAVAILABLE()
+        || orders.some((order) => order.id === before || (symbol !== null && order.symbol !== symbol))) return PROVIDER_UNAVAILABLE()
     const nextCursor = !compact && orders.length === limit ? orders.at(-1)?.id : null
     return json({ environment: "paper", accountId: ready.connection.accountId, orders, nextCursor })
 }
