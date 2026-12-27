@@ -4,6 +4,7 @@ import {
     RECONNECT_REQUIRED, type AlpacaDeps,
 } from "./deps"
 import { alpacaRequest } from "./http"
+import { decimalString } from "./normalize"
 
 const queries = new Map([
     ["1D", "period=1D&timeframe=5Min&pnl_reset=no_reset"],
@@ -48,11 +49,47 @@ function equityPoints(body: unknown, startedTradingAt: number | null) {
     return points
 }
 
+const FILL_PAGE_SIZE = 100
+const FILL_ID = /^[A-Za-z0-9:_-]{1,128}$/
+
+function parseFill(raw: unknown) {
+    if (typeof raw !== "object" || !raw) return null
+    const { id, activity_type, transaction_time, symbol, side, qty, price } = raw as Record<string, unknown>
+    if (activity_type !== "FILL" || typeof id !== "string" || !FILL_ID.test(id)
+        || typeof symbol !== "string" || !/^[A-Z0-9./-]{1,32}$/.test(symbol)
+        || (side !== "buy" && side !== "sell") || typeof transaction_time !== "string") return null
+    const time = Date.parse(transaction_time) / 1000
+    const quantity = decimalString(qty), fillPrice = decimalString(price)
+    if (!Number.isFinite(time) || time <= 0 || !quantity || Number(quantity) <= 0
+        || !fillPrice || Number(fillPrice) <= 0) return null
+    return { id, time, symbol, side, quantity, price: fillPrice }
+}
+
+async function getFillPage(req: Request, deps: AlpacaDeps, userId: string): Promise<Response> {
+    const cursor = new URL(req.url).searchParams.get("cursor")
+    if (cursor !== null && !FILL_ID.test(cursor)) return failure(400, "invalid_cursor", "Invalid fill page.")
+    const ready = await readyConnection(deps, userId, "paper")
+    if (ready instanceof Response) return ready
+    const query = new URLSearchParams({ direction: "asc", page_size: String(FILL_PAGE_SIZE) })
+    if (cursor) query.set("page_token", cursor)
+    const result = await alpacaRequest(deps.fetch, "paper", "GET", "/v2/account/activities/FILL?" + query, ready.auth)
+    if (isAuthFailure(result)) return RECONNECT_REQUIRED("paper")
+    if (result.kind !== "ok" || !Array.isArray(result.body) || result.body.length > FILL_PAGE_SIZE) {
+        return PROVIDER_UNAVAILABLE()
+    }
+    const fills = result.body.map(parseFill)
+    if (fills.some((fill) => fill === null || fill.id === cursor)) return PROVIDER_UNAVAILABLE()
+    const nextCursor = fills.length === FILL_PAGE_SIZE ? fills.at(-1)?.id : null
+    return json({ environment: "paper", accountId: ready.connection.accountId, fills, nextCursor })
+}
+
 export async function getPaperPortfolioHistory(req: Request, deps: AlpacaDeps): Promise<Response> {
     if (!deps.config || !deps.store || !deps.paperTestOwner) return NOT_CONFIGURED()
     const userId = await deps.verifyUser(req)
     if (!userId || userId !== deps.paperTestOwner) return NOT_AUTHENTICATED()
-    const range = new URL(req.url).searchParams.get("range") ?? ""
+    const search = new URL(req.url).searchParams
+    if (search.get("view") === "fills") return getFillPage(req, deps, userId)
+    const range = search.get("range") ?? ""
     const query = queries.get(range)
     if (!query) return failure(400, "invalid_range", "Choose an available portfolio chart range.")
     const ready = await readyConnection(deps, userId, "paper")

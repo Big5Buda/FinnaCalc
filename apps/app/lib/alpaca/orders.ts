@@ -401,14 +401,31 @@ export async function listPaperOrders(req: Request, deps: AlpacaDeps): Promise<R
     if (!userId) return NOT_AUTHENTICATED()
     const ready = await readyConnection(deps, userId, "paper")
     if (ready instanceof Response) return ready
-    const result = await alpacaRequest(deps.fetch, "paper", "GET", "/v2/orders?status=all&limit=100&direction=desc", ready.auth)
+    const params = new URL(req.url).searchParams
+    const symbol = params.get("symbol")
+    const before = params.get("before")
+    const compact = params.get("recent") === "true"
+    if ((symbol !== null && !/^[A-Z0-9]{1,16}(?:[./-][A-Z0-9]{1,15})?$/.test(symbol))
+        || (before !== null && (!symbol || !/^[A-Za-z0-9_-]{1,128}$/.test(before)))
+        || (compact && (!symbol || before !== null))) {
+        return failure(400, "invalid_filter", "Invalid transaction history filters.")
+    }
+    const limit = compact ? 3 : 100
+    const query = new URLSearchParams({ status: "all", limit: String(limit), direction: "desc" })
+    if (symbol) query.set("symbols", symbol)
+    if (before) query.set("before_order_id", before)
+    const result = await alpacaRequest(deps.fetch, "paper", "GET", "/v2/orders?" + query, ready.auth)
     if (isAuthFailure(result)) {
         await markConnection(deps, userId, ready.connection, { status: "reconnect_required", failureCode: "unauthorized" })
         return RECONNECT_REQUIRED("paper")
     }
     if (result.kind !== "ok" || !Array.isArray(result.body)) return PROVIDER_UNAVAILABLE()
     const orders = result.body.map(parseOrder).filter((o): o is Order => o !== null)
-    return json({ environment: "paper", accountId: ready.connection.accountId, orders })
+    if (!symbol) return json({ environment: "paper", accountId: ready.connection.accountId, orders })
+    if (result.body.length > limit || orders.length !== result.body.length
+        || orders.some((order) => order.id === before || order.symbol !== symbol)) return PROVIDER_UNAVAILABLE()
+    const nextCursor = !compact && orders.length === limit ? orders.at(-1)?.id : null
+    return json({ environment: "paper", accountId: ready.connection.accountId, orders, nextCursor })
 }
 
 /**

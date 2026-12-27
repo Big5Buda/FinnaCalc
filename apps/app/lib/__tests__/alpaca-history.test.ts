@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest"
 import { DIRECT_PAPER_CREDENTIAL } from "../alpaca/config"
 import { getPaperPortfolioHistory } from "../alpaca/history"
+import { listPaperOrders } from "../alpaca/orders"
 import { FakeAlpaca, MemoryAlpacaStore, makeDeps, request } from "./alpaca-fakes"
 
 const owner = "paper-owner"
@@ -66,6 +67,48 @@ describe("Paper portfolio equity history", () => {
                 { t: 500, c: 1100 },
             ],
         })
+    })
+
+    it("pages actual partial fills in order without losing the fractional execution quantity", async () => {
+        const { fetch, deps } = fixture()
+        const fills = Array.from({ length: 100 }, (_, index) => ({
+            activity_type: "FILL", id: `time::${index}`, symbol: "AAPL", side: "buy",
+            qty: "0.125", price: "100.1234", transaction_time: new Date((index + 1) * 1000).toISOString(),
+            type: "partial_fill",
+        }))
+        fetch.mockResolvedValueOnce(Response.json(fills)).mockResolvedValueOnce(Response.json([]))
+        const path = "/api/alpaca/paper/history?view=fills"
+        const first = await getPaperPortfolioHistory(request("GET", path, owner), deps)
+        expect(await first.json()).toMatchObject({
+            accountId, nextCursor: "time::99",
+            fills: expect.arrayContaining([{ id: "time::0", time: 1, symbol: "AAPL", side: "buy", quantity: "0.125", price: "100.1234" }]),
+        })
+        const next = await getPaperPortfolioHistory(request("GET", path + "&cursor=time%3A%3A99", owner), deps)
+        expect(await next.json()).toMatchObject({ fills: [], nextCursor: null })
+        expect(fetch.mock.calls[1]?.[0]).toContain("page_token=time%3A%3A99")
+        expect((await getPaperPortfolioHistory(request("GET", path, "other"), deps)).status).toBe(401)
+        expect(fetch).toHaveBeenCalledTimes(2)
+    })
+
+    it("requests only three recent symbol orders and supports paging the full list", async () => {
+        const { fetch, deps } = fixture()
+        const orders = Array.from({ length: 100 }, (_, index) => ({
+            id: `order-${index}`, client_order_id: `client-${index}`, symbol: "BRK.B", status: "expired",
+        }))
+        fetch.mockResolvedValueOnce(Response.json(orders.slice(0, 3)))
+            .mockResolvedValueOnce(Response.json(orders)).mockResolvedValueOnce(Response.json([]))
+        const path = "/api/alpaca/paper/orders?symbol=BRK.B"
+        const recent = await listPaperOrders(request("GET", path + "&recent=true", owner), deps)
+        const recentData = await recent.json()
+        expect(recentData.orders).toHaveLength(3)
+        expect(recentData.orders[0].status).toBe("expired")
+        expect(recentData.nextCursor).toBeNull()
+        expect(fetch.mock.calls[0]?.[0]).toContain("limit=3&direction=desc&symbols=BRK.B")
+        const page = await listPaperOrders(request("GET", path, owner), deps)
+        expect(await page.json()).toMatchObject({ nextCursor: "order-99" })
+        const next = await listPaperOrders(request("GET", path + "&before=order-99", owner), deps)
+        expect(await next.json()).toMatchObject({ orders: [], nextCursor: null })
+        expect(fetch.mock.calls[2]?.[0]).toContain("before_order_id=order-99")
     })
 
     it("rejects other owners, missing preview configuration, invalid ranges and missing connections before a provider read", async () => {
