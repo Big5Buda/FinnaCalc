@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto"
 import {
-    alpacaScreenerData, latestCompletedScreenerSession, prepareScreenerHistory, recoverScreenerShareCount, refreshAlpacaScreener, screenerCohort, screenerSession,
+    alpacaScreenerData, isCompletedScreenerWeek, latestCompletedScreenerSession, prepareScreenerHistory, rankScreenerMovers, recoverScreenerShareCount, refreshAlpacaScreener, screenerCohort, screenerSession,
     screenerRow, type Feed, type History, type ScreenerReference,
 } from "../apps/app/lib/market-provider/alpaca-screener"
 
@@ -116,4 +116,47 @@ export async function seedCompletedScreener(config: WorkerConfig) {
     } finally {
         await database(`alpaca_screener_lease?token=eq.${token}`, undefined, undefined, "DELETE")
     }
+}
+
+/** Publish the last completed consolidated session and, on weekends, its weekly movers. */
+export async function publishCompletedScreener(config: WorkerConfig) {
+    const started = Date.now()
+    const session = latestCompletedScreenerSession(started)
+    if (!session || started < session.close + 15 * 60_000) return "no-completed-session"
+    const database = screenerDatabase(config)
+    const existing = await database("alpaca_screener_completed?select=kind,session_date") as
+        { kind: string; session_date: string }[]
+    const needsDaily = !existing.some(row => row.kind === "daily" && row.session_date >= session.day)
+    const needsWeek = isCompletedScreenerWeek(session.day, started)
+        && !existing.some(row => row.kind === "weekly" && row.session_date >= session.day)
+    if (!needsDaily && !needsWeek) return "up-to-date"
+    const [input] = await database("alpaca_screener_input?select=as_of,equity_reference") as StoredReference[]
+    if (!input || input.as_of > session.day) throw new Error("An approved US equity reference is required")
+    const cohort = screenerCohort(input.equity_reference.map(recoverScreenerShareCount))
+    const data = alpacaScreenerData({ ...config, feed: "sip", deadline: started + 245_000 })
+    const history = await prepareScreenerHistory(cohort.map(row => row.symbol), session, data, true)
+    const rows = cohort.map(reference => {
+        const row = screenerRow(reference, undefined, history.rows.get(reference.symbol), session, started, true)
+        const cap = row.market_cap_usd
+        return { ...row, market_cap_category: cap === null ? null : cap < 2e9 ? "small" : cap < 10e9 ? "mid" : "large" }
+    })
+    const snapshots = []
+    const metadata = { session_date: session.day, as_of: new Date(session.close).toISOString() }
+    if (needsDaily && rows.some(row => row.price_usd !== null)) {
+        snapshots.push({ ...metadata, kind: "daily", payload: rows })
+    }
+    if (needsWeek) {
+        const weekly = rows.flatMap(row => {
+            const week = history.rows.get(row.symbol)?.week
+            return week ? [{ symbol: row.symbol, price_usd: week.price, volume: week.volume, session_change_pct: week.changePct }] : []
+        })
+        const { mostActive, gainers, losers } = rankScreenerMovers(weekly)
+        if ([mostActive, gainers, losers].every(group => group.length === 3)) {
+            const shortlist = [...mostActive, ...gainers, ...losers]
+            snapshots.push({ ...metadata, kind: "weekly", payload: [...new Map(shortlist.map(row => [row.symbol, row])).values()] })
+        }
+    }
+    if (!snapshots.length) throw new Error("Completed SIP bars did not produce a publishable snapshot")
+    await database("rpc/alpaca_screener_publish_completed", { snapshots })
+    return { status: "published", day: session.day, kinds: snapshots.map(row => row.kind) }
 }

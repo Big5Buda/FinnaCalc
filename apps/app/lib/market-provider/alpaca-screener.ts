@@ -20,7 +20,9 @@ export type ScreenerReference = {
 
 type Session = { day: string; open: number; close: number }
 export type History = { priorClose: number | null; close1m: number | null; close6m: number | null;
-    averageVolume1m: number | null; averageVolume6m: number | null; completedBar?: Bar }
+    averageVolume1m: number | null; averageVolume6m: number | null; completedBar?: Bar; week?: WeeklyBar }
+
+type WeeklyBar = { price: number; volume: number; changePct: number }
 
 const positive = (value: unknown): value is number =>
     typeof value === "number" && Number.isFinite(value) && value > 0
@@ -112,6 +114,54 @@ export function screenerHistory(day: string, bars: readonly Bar[]): History {
     const priorClose = prior.findLast(row => row.day === priorSession)?.bar.c ?? null
     return { priorClose, close1m: atOrBefore(month), close6m: atOrBefore(sixMonths),
         averageVolume1m: averageSince(month), averageVolume6m: averageSince(sixMonths) }
+}
+
+function weekStart(day: string) {
+    const date = new Date(day + "T12:00:00Z")
+    date.setUTCDate(date.getUTCDate() - (date.getUTCDay() + 6) % 7)
+    return date.toISOString().slice(0, 10)
+}
+
+export function isCompletedScreenerWeek(day: string, now: number) {
+    const current = equityClock(now).day
+    const weekday = new Date(current + "T12:00:00Z").getUTCDay()
+    return weekStart(day) < weekStart(current) || weekday === 6 || weekday === 0
+}
+
+export function screenerWeek(day: string, bars: readonly Bar[]): WeeklyBar | undefined {
+    const monday = weekStart(day)
+    const start = previousEquitySession(monday)
+    if (!start) return undefined
+    const byDay = new Map(bars.map(bar => [dateOfBar(bar), bar]))
+    const close = byDay.get(day)?.c
+    const previousClose = byDay.get(start)?.c
+    if (!positive(close) || !positive(previousClose)) return undefined
+    let volume = 0
+    for (let date = day; date >= monday;) {
+        const shares = byDay.get(date)?.v
+        if (typeof shares !== "number" || !Number.isSafeInteger(shares) || shares < 0) return undefined
+        volume += shares
+        const previous = previousEquitySession(date)
+        if (!previous) return undefined
+        date = previous
+    }
+    const changePct = (close / previousClose - 1) * 100
+    if (!Number.isSafeInteger(volume) || !Number.isFinite(changePct)) return undefined
+    return { price: close, volume, changePct }
+}
+
+export type MoverRow = { symbol: string; price_usd: number | null; volume: number | null; session_change_pct: number | null }
+
+export function rankScreenerMovers<T extends MoverRow>(rows: T[]) {
+    const bySymbol = (a: T, b: T) => a.symbol.localeCompare(b.symbol)
+    const priced = rows.filter(row => positive(row.price_usd) && row.price_usd >= 0.00005)
+    const mostActive = priced.filter(row => (row.volume ?? 0) > 0)
+        .sort((a, b) => b.volume! - a.volume! || bySymbol(a, b)).slice(0, 3)
+    const gainers = priced.filter(row => (row.session_change_pct ?? 0) > 0)
+        .sort((a, b) => b.session_change_pct! - a.session_change_pct! || bySymbol(a, b)).slice(0, 3)
+    const losers = priced.filter(row => (row.session_change_pct ?? 0) < 0)
+        .sort((a, b) => a.session_change_pct! - b.session_change_pct! || bySymbol(a, b)).slice(0, 3)
+    return { mostActive, gainers, losers }
 }
 
 export function screenerRow(reference: ScreenerReference, snapshot: Snapshot | undefined,
@@ -220,7 +270,10 @@ export function alpacaScreenerData(
             return new Map(symbols.map(symbol => {
                 const series = bars[symbol] ?? []
                 const summary: History = screenerHistory(session.day, series)
-                if (completed) summary.completedBar = series.find(bar => dateOfBar(bar) === session.day)
+                if (completed) {
+                    summary.completedBar = series.find(bar => dateOfBar(bar) === session.day)
+                    summary.week = screenerWeek(session.day, series)
+                }
                 return [symbol, summary]
             }))
         },

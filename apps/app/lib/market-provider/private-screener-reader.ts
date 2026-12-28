@@ -1,7 +1,8 @@
 import { createClient } from "@supabase/supabase-js"
 import { defaultAlpacaDeps, failure, json } from "../alpaca/deps"
 import { symbolProfile } from "../investing/catalog"
-import { screenerSession } from "./alpaca-screener"
+import { latestCompletedScreenerSession, rankScreenerMovers, screenerSession, type MoverRow } from "./alpaca-screener"
+import { easternInstant, equityClock } from "./equity-sessions"
 
 type Row = {
     symbol: string
@@ -18,7 +19,7 @@ type Row = {
 }
 
 const unavailable = () => failure(503, "market_data_unavailable", "Market data is unavailable right now.")
-const name = (row: Row) => symbolProfile(row.symbol)?.name ?? row.symbol
+const name = (row: { symbol: string }) => symbolProfile(row.symbol)?.name ?? row.symbol
 const compareTicker = (a: Row, b: Row) => a.symbol.localeCompare(b.symbol)
 
 function selection(query: URLSearchParams) {
@@ -41,11 +42,11 @@ function selection(query: URLSearchParams) {
         field, min: readBound(parameter + "MoreThan"), max: readBound(parameter + "LowerThan"),
     }))
     const requestedSort = query.get("sort")
-    const sort = requestedSort === "changePct" ? changeField
+    const sort: typeof filters[number][1] = requestedSort === "changePct" ? changeField
         : filters.find(([field]) => field === requestedSort)?.[1] ?? "volume"
     return { caps, limits, sort, changeField, volumeField, ascending: query.get("dir") === "asc",
         bySymbol: query.get("sort") === "symbol",
-        active: caps.length > 0 || limits.some(limit => limit.min !== null || limit.max !== null) }
+        active: caps.length > 0 || limits.some(limit => limit.min !== null || limit.max !== null) } as const
 }
 
 export function screenPrivateRows(rows: Row[], query: URLSearchParams) {
@@ -71,17 +72,39 @@ export function screenPrivateRows(rows: Row[], query: URLSearchParams) {
     }))
 }
 
-export function privateMarketMovers(rows: Row[]) {
-    const row = (entry: Row) => ({ symbol: entry.symbol, name: name(entry), price: entry.price_usd,
+export function privateMarketMovers(rows: MoverRow[]) {
+    const row = (entry: MoverRow) => ({ symbol: entry.symbol, name: name(entry), price: entry.price_usd,
         volume: entry.volume, changePct: entry.session_change_pct })
-    const priced = rows.filter(entry => entry.price_usd !== null)
-    const mostActive = priced.filter(entry => (entry.volume ?? 0) > 0)
-        .sort((a, b) => b.volume! - a.volume! || compareTicker(a, b)).slice(0, 3).map(row)
-    const gainers = priced.filter(entry => (entry.session_change_pct ?? 0) > 0)
-        .sort((a, b) => b.session_change_pct! - a.session_change_pct! || compareTicker(a, b)).slice(0, 3).map(row)
-    const losers = priced.filter(entry => (entry.session_change_pct ?? 0) < 0)
-        .sort((a, b) => a.session_change_pct! - b.session_change_pct! || compareTicker(a, b)).slice(0, 3).map(row)
-    return { mostActive, movers: mostActive, gainers, losers }
+    const ranked = rankScreenerMovers(rows)
+    const mostActive = ranked.mostActive.map(row)
+    return { mostActive, movers: mostActive, gainers: ranked.gainers.map(row), losers: ranked.losers.map(row) }
+}
+
+export function isCurrentMoverSnapshot(snapshot: { session_date: string; as_of: string }, now: number) {
+    const session = screenerSession(now)
+    // Allow the normal 15-minute cadence, schedule jitter and worker runtime.
+    const grace = 40 * 60_000
+    const asOf = Date.parse(snapshot.as_of)
+    if (!Number.isFinite(asOf) || asOf > now) return false
+    if (session && (now - session.open >= grace || snapshot.session_date === session.day)) {
+        return snapshot.session_date === session.day && now - asOf < grace
+    }
+    const completed = latestCompletedScreenerSession(now)
+    return completed !== null && snapshot.session_date === completed.day
+        && asOf >= completed.close - grace && asOf <= completed.close
+}
+
+function isCurrentCompletedSnapshot(day: string, now: number) {
+    // The overnight snapshot can remain current until the 2 a.m. Central run
+    // and its retry window finish (4 a.m. Eastern).
+    const eastern = equityClock(now).day
+    const cutoff = easternInstant(eastern, 4 * 60)
+    if (cutoff === null) return false
+    if (now >= cutoff) return day === latestCompletedScreenerSession(cutoff)?.day
+    const yesterday = equityClock(cutoff - 12 * 60 * 60_000).day
+    const priorCutoff = easternInstant(yesterday, 4 * 60)
+    return day === latestCompletedScreenerSession(now)?.day
+        || (priorCutoff !== null && day === latestCompletedScreenerSession(priorCutoff)?.day)
 }
 
 export async function readPrivateScreener(req: Request, movers: boolean) {
@@ -98,27 +121,58 @@ export async function readPrivateScreener(req: Request, movers: boolean) {
     try { if (!movers) selection(query) }
     catch { return failure(400, "invalid_screener_filter", "Enter a valid filter value.") }
     const db = createClient(endpoint, secret, { auth: { autoRefreshToken: false, persistSession: false } })
+    const completed = (kind: "daily" | "weekly") => db.from("alpaca_screener_completed")
+        .select("session_date,as_of,payload").eq("kind", kind).maybeSingle()
+    const now = Date.now()
+    if (!movers && query.get("snapshot") === "completed") {
+        const { data, error } = await completed("daily")
+        if (error || !data || !isCurrentCompletedSnapshot(data.session_date, now)
+            || !Array.isArray(data.payload) || data.payload.length !== 2000) return unavailable()
+        return json({ rows: screenPrivateRows(data.payload, query), universeSize: data.payload.length,
+            asOf: data.as_of, volumeBasis: "completed-sip" })
+    }
+
     const snapshot = () => db.from("alpaca_screener_snapshot").select("session_date,as_of,feed").single()
+    let partialMovers: Response | undefined
     for (let attempt = 0; attempt < 2; attempt++) {
         const first = await snapshot()
-        if (first.error || !first.data) return unavailable()
+        if (first.error || !first.data || (movers && !isCurrentMoverSnapshot(first.data, Date.now()))) break
         const table = () => db.from("alpaca_screener_stock").select(
             "symbol,market_cap_category,price_usd,volume,session_change_pct,change_pct_1m,change_pct_6m,relative_volume_1m,relative_volume_6m,eps_ttm_usd,pe_ttm",
         ).order("symbol")
         const [page1, page2] = await Promise.all([table().range(0, 999), table().range(1000, 1999)])
-        if (page1.error || page2.error) return unavailable()
+        if (page1.error || page2.error) break
         const last = await snapshot()
-        if (last.error || !last.data) return unavailable()
+        if (last.error || !last.data) break
         if (first.data.as_of !== last.data.as_of) continue
         const rows: Row[] = [...page1.data, ...page2.data]
-        if (rows.length !== 2000) return unavailable()
+        if (rows.length !== 2000) break
         if (!movers) return json({ rows: screenPrivateRows(rows, query), universeSize: rows.length,
             asOf: first.data.as_of, universeLabel: "IWB and IWM holdings" })
-        return json({ ...privateMarketMovers(rows), sessionDate: first.data.session_date, asOf: first.data.as_of,
+        const rankings = privateMarketMovers(rows)
+        const response = json({ ...rankings, sessionDate: first.data.session_date, asOf: first.data.as_of,
             delayMinutes: first.data.feed === "delayed_sip" ? 15 : 0,
-            session: screenerSession(Date.now())?.day === first.data.session_date ? "intraday" : "closed",
+            session: screenerSession(now)?.day === first.data.session_date ? "intraday" : "closed",
             scope: { provider: `alpaca-${first.data.feed}`, volumeBasis: "alpaca-trading-day-feed",
                 symbols: rows.map(row => row.symbol) } })
+        const lengths = [rankings.mostActive.length, rankings.gainers.length, rankings.losers.length]
+        if (lengths.every(length => length === 3)) return response
+        if (lengths.some(length => length > 0)) partialMovers = response
+        break
     }
-    return unavailable()
+    if (!movers) return unavailable()
+
+    const { data, error } = await completed("weekly")
+    const age = now - Date.parse(data?.as_of ?? "")
+    // Keep an earlier completed week available during a missed weekend run.
+    if (error || !data || !(age >= 0 && age < 14 * 86400_000) || !Array.isArray(data.payload)) {
+        return partialMovers ?? unavailable()
+    }
+    const rankings = privateMarketMovers(data.payload)
+    if (![rankings.mostActive, rankings.gainers, rankings.losers].every(group => group.length === 3)) {
+        return partialMovers ?? unavailable()
+    }
+    return json({ ...rankings, sessionDate: data.session_date, asOf: data.as_of, delayMinutes: 0, session: "closed",
+        scope: { provider: "alpaca-sip-weekly", volumeBasis: "completed-sip-week",
+            symbols: (data.payload as MoverRow[]).map(row => row.symbol) } })
 }

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest"
-import { alpacaScreenerData, latestCompletedScreenerSession, recoverScreenerShareCount, refreshAlpacaScreener, screenerCohort, screenerHistory, screenerRow, screenerSession } from "../market-provider/alpaca-screener"
+import { alpacaScreenerData, isCompletedScreenerWeek, latestCompletedScreenerSession, recoverScreenerShareCount, refreshAlpacaScreener, screenerCohort, screenerHistory, screenerRow, screenerSession, screenerWeek } from "../market-provider/alpaca-screener"
 
 const now = Date.parse("2027-02-26T16:30:00Z")
 const session = screenerSession(now)!
@@ -107,6 +107,33 @@ describe("private Alpaca screener", () => {
         const row = screenerRow(reference, undefined, history, completed, beforeOpen, true)
         expect(row).toMatchObject({ price_usd: 20, volume: 180, trade_at: "2026-12-24T05:00:00.000Z" })
         expect(row.session_change_pct).toBeCloseTo(5.2632, 4)
+    })
+
+    it("ranks a shortened week using all completed sessions and the previous week's close", () => {
+        const bars = [
+            bar("2026-12-18", 100, 800), bar("2026-12-21", 104, 10),
+            bar("2026-12-22", 105, 20), bar("2026-12-23", 103, 30), bar("2026-12-24", 106, 40),
+        ]
+        const result = screenerWeek("2026-12-24", bars)!
+        expect(result).toMatchObject({ price: 106, volume: 100 })
+        expect(result.changePct).toBeCloseTo(6)
+        expect(screenerWeek("2026-12-24", bars.filter(row => row.v !== 20))).toBeUndefined()
+        expect(isCompletedScreenerWeek("2026-12-24", Date.parse("2026-12-25T08:00:00Z"))).toBe(false)
+        expect(isCompletedScreenerWeek("2026-12-24", Date.parse("2026-12-26T08:00:00Z"))).toBe(true)
+    })
+
+    it("requests the consolidated historical feed through the completed session close", async () => {
+        const completed = latestCompletedScreenerSession(now)!
+        const fetcher = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ bars: {
+            TEST: [bar(completed.day, 101, 1000)],
+        } }))
+        const data = alpacaScreenerData({ key: "fixture", secret: "fixture", feed: "sip", deadline: now + 60_000 },
+            fetcher, () => now)
+        const history = await data.history(["TEST"], completed, true)
+        const request = new URL(String(fetcher.mock.calls[0][0]))
+        expect(request.searchParams.get("feed")).toBe("sip")
+        expect(request.searchParams.get("end")).toBe(new Date(completed.close).toISOString())
+        expect(history.get("TEST")?.completedBar?.v).toBe(1000)
     })
 
     it("respects the Alpaca quota reset before retrying a 429", async () => {

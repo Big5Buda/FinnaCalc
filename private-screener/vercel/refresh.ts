@@ -1,11 +1,11 @@
 import type { IncomingMessage, ServerResponse } from "node:http"
 import { handleSchedule } from "@vercel/schedules"
-import { checkPrivateScreener, runPrivateScreener, seedCompletedScreener, type WorkerConfig } from "../refresh"
+import { checkPrivateScreener, publishCompletedScreener, runPrivateScreener, seedCompletedScreener, type WorkerConfig } from "../refresh"
 
 import { refreshScreenerFundamentals } from "../fundamentals"
 
 const scheduledRefresh = handleSchedule(async ({ name }) => {
-    if (!["private-screener-open", "private-screener-day", "private-screener-health", "private-screener-fundamentals", "private-screener-seed"].includes(name)
+    if (!["private-screener-open", "private-screener-day", "private-screener-health", "private-screener-fundamentals", "private-screener-seed", "private-screener-completed"].includes(name)
         || process.env.VERCEL_ENV !== "preview") {
         throw new Error("Unexpected Screener schedule or environment")
     }
@@ -13,6 +13,10 @@ const scheduledRefresh = handleSchedule(async ({ name }) => {
         SUPABASE_SERVICE_ROLE_KEY: databaseKey } = process.env
     if (!key || !secret || !origin || !databaseKey) throw new Error("Missing Screener credentials")
     const config: WorkerConfig = { key, secret, feed: "iex", origin, databaseKey }
+    if (name === "private-screener-completed") {
+        console.info("[private-screener] completed SIP", await publishCompletedScreener(config))
+        return
+    }
     if (name === "private-screener-fundamentals") {
         console.info("[private-screener] fundamentals", await refreshScreenerFundamentals(config))
         return
