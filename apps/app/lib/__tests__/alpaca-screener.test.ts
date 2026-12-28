@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest"
-import { alpacaScreenerData, recoverScreenerShareCount, refreshAlpacaScreener, screenerCohort, screenerHistory, screenerRow, screenerSession } from "../market-provider/alpaca-screener"
+import { alpacaScreenerData, latestCompletedScreenerSession, recoverScreenerShareCount, refreshAlpacaScreener, screenerCohort, screenerHistory, screenerRow, screenerSession } from "../market-provider/alpaca-screener"
 
 const now = Date.parse("2027-02-26T16:30:00Z")
 const session = screenerSession(now)!
@@ -95,6 +95,18 @@ describe("private Alpaca screener", () => {
         snapshots.mockRejectedValueOnce(new Error("Alpaca unavailable"))
         await expect(refreshAlpacaScreener(input)).rejects.toThrow("Alpaca unavailable")
         expect(publish).not.toHaveBeenCalled()
+    })
+
+    it("uses the prior completed holiday-week session before the market opens", () => {
+        const beforeOpen = Date.parse("2026-12-28T13:55:00Z")
+        const completed = latestCompletedScreenerSession(beforeOpen)!
+        expect(completed.day).toBe("2026-12-24")
+        expect(new Date(completed.close).toISOString()).toBe("2026-12-24T18:00:00.000Z")
+        const history = { ...screenerHistory(completed.day, [bar("2026-12-23", 19, 150)]),
+            completedBar: bar(completed.day, 20, 180) }
+        const row = screenerRow(reference, undefined, history, completed, beforeOpen, true)
+        expect(row).toMatchObject({ price_usd: 20, volume: 180, trade_at: "2026-12-24T05:00:00.000Z" })
+        expect(row.session_change_pct).toBeCloseTo(5.2632, 4)
     })
 
     it("respects the Alpaca quota reset before retrying a 429", async () => {

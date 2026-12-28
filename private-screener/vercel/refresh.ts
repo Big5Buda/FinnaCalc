@@ -1,11 +1,11 @@
 import type { IncomingMessage, ServerResponse } from "node:http"
 import { handleSchedule } from "@vercel/schedules"
-import { checkPrivateScreener, runPrivateScreener, type WorkerConfig } from "../refresh"
+import { checkPrivateScreener, runPrivateScreener, seedCompletedScreener, type WorkerConfig } from "../refresh"
 
 import { refreshScreenerFundamentals } from "../fundamentals"
 
 const scheduledRefresh = handleSchedule(async ({ name }) => {
-    if (!["private-screener-open", "private-screener-day", "private-screener-health", "private-screener-fundamentals"].includes(name)
+    if (!["private-screener-open", "private-screener-day", "private-screener-health", "private-screener-fundamentals", "private-screener-seed"].includes(name)
         || process.env.VERCEL_ENV !== "preview") {
         throw new Error("Unexpected Screener schedule or environment")
     }
@@ -15,6 +15,10 @@ const scheduledRefresh = handleSchedule(async ({ name }) => {
     const config: WorkerConfig = { key, secret, feed: "iex", origin, databaseKey }
     if (name === "private-screener-fundamentals") {
         console.info("[private-screener] fundamentals", await refreshScreenerFundamentals(config))
+        return
+    }
+    if (name === "private-screener-seed") {
+        console.info("[private-screener] seed", await seedCompletedScreener(config))
         return
     }
     if (name === "private-screener-health") {
