@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto"
 import {
-    alpacaScreenerData, prepareScreenerHistory, recoverScreenerShareCount, refreshAlpacaScreener, screenerCohort, screenerSession,
-    type Feed, type History, type ScreenerReference,
+    alpacaScreenerData, latestCompletedScreenerSession, prepareScreenerHistory, recoverScreenerShareCount, refreshAlpacaScreener, screenerCohort, screenerSession,
+    screenerRow, type Feed, type History, type ScreenerReference,
 } from "../apps/app/lib/market-provider/alpaca-screener"
 
 type Baseline = {
@@ -89,5 +89,31 @@ export async function runPrivateScreener(config: WorkerConfig) {
         })
     } finally {
         await database(`alpaca_screener_lease?token=eq.${jobToken}`, undefined, undefined, "DELETE")
+    }
+}
+
+/** Fill an empty store from the last completed exchange session. Manual only. */
+export async function seedCompletedScreener(config: WorkerConfig) {
+    const started = Date.now()
+    const session = latestCompletedScreenerSession(started)
+    if (!session) return { status: "no-completed-session" }
+    const database = screenerDatabase(config)
+    const token = randomUUID()
+    if (!await database("rpc/alpaca_screener_claim", { p_token: token })) return { status: "already-running" }
+    try {
+        const existing = await database("alpaca_screener_snapshot?select=as_of")
+        if (existing.length) return { status: "snapshot-already-present" }
+        const [input] = await database("alpaca_screener_input?select=as_of,equity_reference") as StoredReference[]
+        const cohort = screenerCohort(input.equity_reference.map(recoverScreenerShareCount))
+        const data = alpacaScreenerData({ ...config, deadline: started + 245_000 })
+        const history = await prepareScreenerHistory(cohort.map(row => row.symbol), session, data, true)
+        const rows = cohort.map(row => screenerRow(row, undefined, history.rows.get(row.symbol), session, started, true))
+        const priced = rows.filter(row => row.price_usd !== null).length
+        const result = await database("rpc/alpaca_screener_publish", {
+            p_session_date: session.day, p_as_of: new Date(session.close).toISOString(), p_feed: config.feed, p_rows: rows,
+        })
+        return { status: result ? "published" : "superseded", day: session.day, rows: rows.length, priced }
+    } finally {
+        await database(`alpaca_screener_lease?token=eq.${token}`, undefined, undefined, "DELETE")
     }
 }

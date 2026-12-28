@@ -20,6 +20,11 @@
       "schedule": "*/15 2-7,15-23 * * *",
       "function": "api/screener-refresh",
       "timezone": "America/Chicago"
+    },
+    "private-screener-seed": {
+      "schedule": "0 7 * * 0",
+      "function": "api/screener-refresh",
+      "timezone": "America/New_York"
     }
   }
 }

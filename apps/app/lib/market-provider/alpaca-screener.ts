@@ -20,7 +20,7 @@ export type ScreenerReference = {
 
 type Session = { day: string; open: number; close: number }
 export type History = { priorClose: number | null; close1m: number | null; close6m: number | null;
-    averageVolume1m: number | null; averageVolume6m: number | null }
+    averageVolume1m: number | null; averageVolume6m: number | null; completedBar?: Bar }
 
 const positive = (value: unknown): value is number =>
     typeof value === "number" && Number.isFinite(value) && value > 0
@@ -43,6 +43,18 @@ export function recoverScreenerShareCount(row: ScreenerReference): ScreenerRefer
     if (positive(row.sharesOutstanding) && Number.isSafeInteger(row.sharesOutstanding)
         && row.sharesAsOf !== null && /^\d{4}-\d{2}-\d{2}$/.test(row.sharesAsOf)) return row
     return { ...row, sharesOutstanding: null, sharesAsOf: null, capInitialized: false, fundamentalsDay: undefined }
+}
+
+export function latestCompletedScreenerSession(now: number): Session | null {
+    const { day, minute } = equityClock(now)
+    if (!equityCalendarCovers(day)) return null
+    const todayClose = equityCloseMinute(day)
+    const completed = todayClose !== null && minute >= todayClose ? day : previousEquitySession(day)
+    if (!completed || !equityCalendarCovers(completed)) return null
+    const closeMinute = equityCloseMinute(completed)
+    const open = easternInstant(completed, 570)
+    const close = closeMinute === null ? null : easternInstant(completed, closeMinute)
+    return open === null || close === null ? null : { day: completed, open, close }
 }
 
 export function screenerCohort(references: ScreenerReference[]) {
@@ -103,11 +115,13 @@ export function screenerHistory(day: string, bars: readonly Bar[]): History {
 }
 
 export function screenerRow(reference: ScreenerReference, snapshot: Snapshot | undefined,
-    history: History | undefined, session: Session, receivedAt: number) {
+    history: History | undefined, session: Session, receivedAt: number, completed = false) {
     const trade = snapshot?.latestTrade
-    const tradeAt = trade?.t ? Date.parse(trade.t) : NaN
-    const price = tradeAt >= session.open && tradeAt < session.close && tradeAt <= receivedAt && positive(trade?.p) ? trade.p : null
-    const bar = snapshot?.dailyBar
+    const bar = completed ? history?.completedBar : snapshot?.dailyBar
+    const tradeAt = completed && bar?.t ? Date.parse(bar.t) : trade?.t ? Date.parse(trade.t) : NaN
+    const price = completed
+        ? bar && dateOfBar(bar) === session.day && positive(bar.c) ? bar.c : null
+        : tradeAt >= session.open && tradeAt < session.close && tradeAt <= receivedAt && positive(trade?.p) ? trade.p : null
     // Alpaca daily bar volume is feed trading-day volume. The historical
     // averages use daily bars from the same feed, with the same volume basis.
     const volume = bar && dateOfBar(bar) === session.day && Number.isSafeInteger(bar.v) && bar.v! >= 0 ? bar.v! : null
@@ -177,10 +191,10 @@ export function alpacaScreenerData(
             if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("Invalid Alpaca snapshots")
             return data as Record<string, Snapshot>
         },
-        async history(symbols: string[], session: Session) {
+        async history(symbols: string[], session: Session, completed = false) {
             const bars: Record<string, Bar[]> = Object.create(null)
             const start = new Date(Date.parse(monthsBefore(session.day, 6)) - 7 * 86400_000).toISOString()
-            const end = new Date(Date.parse(session.day + "T00:00:00Z")).toISOString()
+            const end = new Date(completed ? session.close : Date.parse(session.day + "T00:00:00Z")).toISOString()
             let pageToken: string | null = null
             const seen = new Set<string>()
             do {
@@ -203,7 +217,12 @@ export function alpacaScreenerData(
                     seen.add(pageToken)
                 }
             } while (pageToken)
-            return new Map(symbols.map(symbol => [symbol, screenerHistory(session.day, bars[symbol] ?? [])]))
+            return new Map(symbols.map(symbol => {
+                const series = bars[symbol] ?? []
+                const summary: History = screenerHistory(session.day, series)
+                if (completed) summary.completedBar = series.find(bar => dateOfBar(bar) === session.day)
+                return [symbol, summary]
+            }))
         },
     }
 }
@@ -213,11 +232,11 @@ type Publish = (session: string, asOf: string, rows: ReturnType<typeof screenerR
 
 /** Fetch the expensive six-month baselines once per session and persist only the summaries. */
 export async function prepareScreenerHistory(
-    symbols: string[], session: Session, data: Pick<AlpacaData, "history">,
+    symbols: string[], session: Session, data: Pick<AlpacaData, "history">, completed = false,
 ) {
     const history = new Map<string, History>()
     for (let offset = 0; offset < symbols.length; offset += 100) {
-        const batch = await data.history(symbols.slice(offset, offset + 100), session)
+        const batch = await data.history(symbols.slice(offset, offset + 100), session, completed)
         for (const [symbol, row] of batch) history.set(symbol, row)
     }
     return { day: session.day, rows: history }
