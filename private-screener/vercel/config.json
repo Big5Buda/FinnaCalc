@@ -1,0 +1,25 @@
+{
+  "version": 3,
+  "schedules": {
+    "private-screener-open": {
+      "schedule": "30,45 9 * * 1-5",
+      "function": "api/screener-refresh",
+      "timezone": "America/New_York"
+    },
+    "private-screener-day": {
+      "schedule": "*/15 10-15 * * 1-5",
+      "function": "api/screener-refresh",
+      "timezone": "America/New_York"
+    },
+    "private-screener-health": {
+      "schedule": "0 7 * * 0",
+      "function": "api/screener-refresh",
+      "timezone": "America/New_York"
+    },
+    "private-screener-fundamentals": {
+      "schedule": "*/15 2-7,15-23 * * *",
+      "function": "api/screener-refresh",
+      "timezone": "America/Chicago"
+    }
+  }
+}
