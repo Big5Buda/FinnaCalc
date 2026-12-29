@@ -14,6 +14,7 @@ export type ScreenerReference = {
     referencePriceUsd: number
     epsTtmUsd: number | null
     fundamentalsDay?: string
+    fundamentalsSession?: string
     fundamentalsRetryAfter?: number
     capInitialized?: boolean
 }
@@ -44,7 +45,7 @@ export function recoverScreenerShareCount(row: ScreenerReference): ScreenerRefer
     if (row.sharesOutstanding === null && row.sharesAsOf === null) return row
     if (positive(row.sharesOutstanding) && Number.isSafeInteger(row.sharesOutstanding)
         && row.sharesAsOf !== null && /^\d{4}-\d{2}-\d{2}$/.test(row.sharesAsOf)) return row
-    return { ...row, sharesOutstanding: null, sharesAsOf: null, capInitialized: false, fundamentalsDay: undefined }
+    return { ...row, sharesOutstanding: null, sharesAsOf: null, capInitialized: false, fundamentalsDay: undefined, fundamentalsSession: undefined }
 }
 
 export function latestCompletedScreenerSession(now: number): Session | null {
@@ -57,6 +58,16 @@ export function latestCompletedScreenerSession(now: number): Session | null {
     const open = easternInstant(completed, 570)
     const close = closeMinute === null ? null : easternInstant(completed, closeMinute)
     return open === null || close === null ? null : { day: completed, open, close }
+}
+
+/** Process each completed session after the close or during its overnight retry window. */
+export function screenerFundamentalsSession(now: number): string | null {
+    const session = latestCompletedScreenerSession(now)
+    if (!session) return null
+    const { day, minute } = equityClock(now)
+    if (session.day === day) return day
+    const yesterday = new Date(Date.parse(day) - 86_400_000).toISOString().slice(0, 10)
+    return session.day === yesterday && minute < 9 * 60 ? session.day : null
 }
 
 export function screenerCohort(references: ScreenerReference[]) {

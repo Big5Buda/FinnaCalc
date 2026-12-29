@@ -17,12 +17,12 @@
       "timezone": "America/New_York"
     },
     "private-screener-fundamentals": {
-      "schedule": "*/15 2-7,15-23 * * *",
+      "schedule": "*/15 2-7,15-23 * * 1-6",
       "function": "api/screener-refresh",
       "timezone": "America/Chicago"
     },
     "private-screener-completed": {
-      "schedule": "0,15,30,45 2 * * *",
+      "schedule": "0,15,30,45 2 * * 2-6",
       "function": "api/screener-refresh",
       "timezone": "America/Chicago"
     },

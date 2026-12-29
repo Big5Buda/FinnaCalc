@@ -1,13 +1,11 @@
 import { randomUUID } from "node:crypto"
 import { fundamentalsFrom } from "../apps/app/lib/investing/fundamentals"
 import { SEC_HEADERS } from "../apps/app/lib/sec"
-import { recoverScreenerShareCount, screenerCohort, screenerSession, type ScreenerReference } from "../apps/app/lib/market-provider/alpaca-screener"
+import { recoverScreenerShareCount, screenerCohort, screenerFundamentalsSession, type ScreenerReference } from "../apps/app/lib/market-provider/alpaca-screener"
 import { screenerDatabase, type WorkerConfig } from "./refresh"
 
 type Input = { as_of: string; equity_reference: ScreenerReference[] }
 type SecTicker = { ticker: string; cik_str: number }
-const centralDay = new Intl.DateTimeFormat("en-CA", { timeZone: "America/Chicago",
-    year: "numeric", month: "2-digit", day: "2-digit" })
 const normalize = (symbol: string) => symbol.replace(/\./g, "-")
 const wait = (delay: number) => new Promise<void>(resolve => setTimeout(resolve, delay))
 
@@ -16,11 +14,11 @@ class SecPause extends Error {
 }
 
 export async function refreshScreenerFundamentals(config: WorkerConfig) {
-    const deadline = Date.now() + 220_000
     const now = new Date()
-    // Keep the rate-limited overnight job out of the intraday writer's window.
-    if (screenerSession(now.getTime())) return { status: "market-open" }
-    const day = centralDay.format(now)
+    const session = screenerFundamentalsSession(now.getTime())
+    if (!session) return { status: "no-new-session" }
+    const day = session
+    const deadline = now.getTime() + 220_000
     const database = screenerDatabase(config)
     const token = randomUUID()
     if (!await database("rpc/alpaca_screener_claim", { p_token: token })) return { status: "busy" }
@@ -28,7 +26,7 @@ export async function refreshScreenerFundamentals(config: WorkerConfig) {
     try {
         const [input] = await database("alpaca_screener_input?select=as_of,equity_reference") as Input[]
         const cohort = screenerCohort((input?.equity_reference ?? []).map(recoverScreenerShareCount))
-        const pending = cohort.filter(row => row.fundamentalsDay !== day)
+        const pending = cohort.filter(row => row.fundamentalsSession !== day)
         if (!pending.length) return { status: "current", remaining: 0 }
         const blockedUntil = Math.max(...cohort.map(row => row.fundamentalsRetryAfter ?? 0))
         if (blockedUntil > Date.now()) return { status: "waiting", remaining: pending.length }
@@ -102,7 +100,7 @@ export async function refreshScreenerFundamentals(config: WorkerConfig) {
                 }
                 row.capInitialized = true
             }
-            row.fundamentalsDay = day
+            row.fundamentalsSession = day
         }
         let processed = 0
         for (let offset = 0; offset < pending.length && Date.now() < deadline && !cooldown; offset += 30) {
