@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest"
-import { alpacaScreenerData, isCompletedScreenerWeek, latestCompletedScreenerSession, recoverScreenerShareCount, refreshAlpacaScreener, screenerCohort, screenerHistory, screenerRow, screenerSession, screenerWeek } from "../market-provider/alpaca-screener"
+import { alpacaScreenerData, isCompletedScreenerWeek, latestCompletedScreenerSession, recoverScreenerShareCount, refreshAlpacaScreener, screenerCohort, screenerFundamentalsSession, screenerHistory, screenerRow, screenerSession, screenerWeek } from "../market-provider/alpaca-screener"
 
 const now = Date.parse("2027-02-26T16:30:00Z")
 const session = screenerSession(now)!
@@ -107,6 +107,16 @@ describe("private Alpaca screener", () => {
         const row = screenerRow(reference, undefined, history, completed, beforeOpen, true)
         expect(row).toMatchObject({ price_usd: 20, volume: 180, trade_at: "2026-12-24T05:00:00.000Z" })
         expect(row.session_change_pct).toBeCloseTo(5.2632, 4)
+    })
+
+    it("assigns SEC work to the completed session across overnight retries and skips closed days", () => {
+        expect(screenerFundamentalsSession(Date.parse("2026-12-24T20:00:00Z"))).toBe("2026-12-24")
+        expect(screenerFundamentalsSession(Date.parse("2026-12-25T08:00:00Z"))).toBe("2026-12-24")
+        expect(screenerFundamentalsSession(Date.parse("2026-12-25T22:00:00Z"))).toBeNull()
+        expect(screenerFundamentalsSession(Date.parse("2026-12-26T08:00:00Z"))).toBeNull()
+        expect(screenerFundamentalsSession(Date.parse("2026-12-28T08:00:00Z"))).toBeNull()
+        expect(screenerFundamentalsSession(Date.parse("2027-02-27T08:00:00Z"))).toBe("2027-02-26")
+        expect(screenerFundamentalsSession(Date.parse("2027-02-27T22:00:00Z"))).toBeNull()
     })
 
     it("ranks a shortened week using all completed sessions and the previous week's close", () => {
