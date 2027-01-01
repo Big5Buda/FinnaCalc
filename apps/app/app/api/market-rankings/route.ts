@@ -3,6 +3,7 @@ import { MarketUnavailable, marketDatabase } from "@/lib/market-provider/acquisi
 import { sharedMarketRankings } from "@/lib/market-provider/finazon-rankings"
 import { servedDailyRankings } from "@/lib/market-provider/overnight-rankings"
 import { publicMarketMoverLists } from "@/lib/market-provider/public-market-movers"
+import { publicCompletedScreenMovers } from "@/lib/market-provider/private-screener-reader"
 import { productionMarket } from "@/lib/market-provider/production"
 
 // Most active / movers / gainers / losers among a fixed set of six liquid U.S.
@@ -26,7 +27,7 @@ export async function GET(request: NextRequest) {
     const scope = request.nextUrl.searchParams.get("scope")
     if (!scope || !SCOPES.has(scope)) return unavailable()
     if (scope === "finazon-daily") {
-        const published = await publicMarketMoverLists()
+        const published = await publicCompletedScreenMovers().catch(() => null) ?? await publicMarketMoverLists()
         if (published) return NextResponse.json(published, {
             headers: { "Cache-Control": "public, max-age=30" },
         })

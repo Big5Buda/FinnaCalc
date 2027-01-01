@@ -17,7 +17,7 @@ vi.mock("@/lib/alpaca/deps", () => ({
 }))
 
 import { GET } from "../route"
-import { readPrivateScreener } from "@/lib/market-provider/private-screener-reader"
+import { publicCompletedScreenMovers, readPrivateScreener } from "@/lib/market-provider/private-screener-reader"
 
 function request(query: string, headers?: HeadersInit) {
     return new Request("https://finnacalc.com/api/screener?" + query, { headers })
@@ -67,4 +67,25 @@ it("keeps legacy requests on completed data and applies the requested display li
 it("does not substitute another dataset if the saved snapshot is incomplete", async () => {
     completed.mockResolvedValue({ data: { session_date: "2026-12-31", payload: rows.slice(0, 9) } })
     expect((await GET(request(""))).status).toBe(503)
+})
+
+it("uses the daily return for an explicit 1-day Screener filter and sort", async () => {
+    const day = await (await GET(request("snapshot=completed&changePeriod=1d&changeMoreThan=3&limit=1"))).json()
+    const month = await (await GET(request("snapshot=completed&changePeriod=1m&changeMoreThan=3&limit=1"))).json()
+    expect(day.rows[0].changePct).toBe(4)
+    expect(month.rows).toEqual([])
+})
+
+it("publishes completed-session movers only after close and from the same daily rows", async () => {
+    completed.mockResolvedValue({ data: {
+        session_date: "2026-12-31", as_of: "2026-12-31T21:00:00Z",
+        payload: rows.map((row, i) => ({ ...row, session_change_pct: i - 1000 })),
+    } })
+    const closed = await publicCompletedScreenMovers()
+    expect(closed).toMatchObject({ session: "closed", sessionDate: "2026-12-31" })
+    expect(closed?.gainers.map(row => row.symbol)).toEqual(["T1999", "T1998", "T1997"])
+    expect(closed?.losers).toHaveLength(3)
+    expect(closed?.mostActive).toHaveLength(3)
+    expect(closed?.scope).not.toHaveProperty("symbols")
+    expect(await publicCompletedScreenMovers(Date.parse("2026-12-31T19:00:00Z"))).toBeNull()
 })
