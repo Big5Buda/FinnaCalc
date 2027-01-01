@@ -6,7 +6,7 @@ vi.mock("../alpaca/deps", () => ({
     json: (data: unknown) => Response.json(data),
     failure: (status: number, error: string) => Response.json({ error }, { status }),
 }))
-import { isCurrentMoverSnapshot, privateMarketMovers, readPrivateScreener, screenPrivateRows } from "../market-provider/private-screener-reader"
+import { isCurrentMoverSnapshot, privateMarketMovers, readPrivateScreener, readPublicMarketMovers, screenPrivateRows } from "../market-provider/private-screener-reader"
 
 const prototype = { symbol: "BBB", market_cap_category: "large", price_usd: 125, volume: 500,
     session_change_pct: 2, change_pct_1m: 10, change_pct_6m: -10,
@@ -94,6 +94,41 @@ describe("private Russell Screener reader", () => {
         expect(response.gainers.map((row: { symbol: string }) => row.symbol)).toEqual(["T5", "T4", "T3"])
         expect(response.losers.map((row: { symbol: string }) => row.symbol)).toEqual(["T0", "T1", "T2"])
         expect(response.mostActive).toHaveLength(3)
+    })
+
+    it("publishes only three ranked lists from the approved preview, without guest access to the screener", async () => {
+        const req = new Request("https://alpaca-paper-test.finnacalc.com/api/alpaca/paper/public-market-movers?snapshot=completed")
+        vi.stubEnv("VERCEL_ENV", "production")
+        vi.stubEnv("VERCEL_GIT_COMMIT_REF", "codex/alpaca-paper-testing")
+        vi.stubEnv("NEXT_PUBLIC_SUPABASE_URL", "https://kesloqtidckaanjtrzmb.supabase.co")
+        vi.stubEnv("SUPABASE_SERVICE_ROLE_KEY", "fixture-service-role")
+        expect((await readPublicMarketMovers(req)).status).toBe(503)
+        expect(from).not.toHaveBeenCalled()
+
+        vi.stubEnv("VERCEL_ENV", "preview")
+        expect((await readPublicMarketMovers(new Request("https://www.finnacalc.com"))).status).toBe(503)
+        vi.useFakeTimers()
+        vi.setSystemTime(new Date("2027-01-01T15:30:00Z"))
+        const weekly = { session_date: "2026-12-31", as_of: "2026-12-31T21:00:00Z",
+            payload: Array.from({ length: 6 }, (_, i) => ({
+                ...prototype, symbol: `T${i}`, session_change_pct: i - 2.5,
+            })) }
+        from.mockImplementation(table => ({
+            select: () => table === "alpaca_screener_completed"
+                ? { eq: () => ({ maybeSingle: async () => ({ data: weekly }) }) }
+                : { single: async () => ({ error: "live snapshot unavailable" }) },
+        }))
+        const response = await readPublicMarketMovers(req)
+        expect(response.status).toBe(200)
+        const rankings = await response.json()
+        expect(Object.keys(rankings).sort()).toEqual(["asOf", "delayMinutes", "gainers", "losers", "mostActive", "scope", "session", "sessionDate"])
+        expect(rankings.gainers.map((row: { symbol: string }) => row.symbol)).toEqual(["T5", "T4", "T3"])
+        expect(rankings.losers).toHaveLength(3)
+        expect(rankings.mostActive).toHaveLength(3)
+        expect(rankings.scope.symbols).toBeUndefined()
+        expect(rankings.gainers[0].eps_ttm_usd).toBeUndefined()
+        expect(verifyUser).not.toHaveBeenCalled()
+        expect((await readPrivateScreener(req, false)).status).toBe(401)
     })
 
     it("requires the verified owner before reading the live data", async () => {
