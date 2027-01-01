@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server"
 import { MarketUnavailable, marketDatabase } from "@/lib/market-provider/acquisition"
 import { sharedMarketRankings } from "@/lib/market-provider/finazon-rankings"
 import { servedDailyRankings } from "@/lib/market-provider/overnight-rankings"
+import { publicMarketMoverLists } from "@/lib/market-provider/public-market-movers"
 import { productionMarket } from "@/lib/market-provider/production"
 
 // Most active / movers / gainers / losers among a fixed set of six liquid U.S.
@@ -25,16 +26,10 @@ export async function GET(request: NextRequest) {
     const scope = request.nextUrl.searchParams.get("scope")
     if (!scope || !SCOPES.has(scope)) return unavailable()
     if (scope === "finazon-daily") {
-        try {
-            const response = await fetch("https://alpaca-paper-test.finnacalc.com/api/alpaca/paper/public-market-movers", {
-                redirect: "error", signal: AbortSignal.timeout(5_000), next: { revalidate: 60 },
-            })
-            if (response.ok) return NextResponse.json(await response.json(), {
-                headers: { "Cache-Control": "public, max-age=30" },
-            })
-        } catch {
-            // Preserve the existing public rankings during a source outage.
-        }
+        const published = await publicMarketMoverLists()
+        if (published) return NextResponse.json(published, {
+            headers: { "Cache-Control": "public, max-age=30" },
+        })
         try {
             const daily = await servedDailyRankings(marketDatabase())
             if (daily) return NextResponse.json(daily, {
