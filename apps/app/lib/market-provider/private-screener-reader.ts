@@ -113,11 +113,22 @@ export async function readPrivateScreener(req: Request, movers: boolean) {
     const owner = defaultAlpacaDeps(req)
     if (!owner.config) return unavailable()
     if (!await owner.verifyUser(req)) return failure(401, "not_authenticated", "Sign in as the owner.")
+    return readScreenerSnapshot(new URL(req.url).searchParams, movers, false)
+}
+
+/** Only the three published rankings are available in this mode. */
+export function readPublicMarketMovers(req: Request) {
+    if (new URL(req.url).hostname !== "alpaca-paper-test.finnacalc.com"
+        || process.env.VERCEL_ENV !== "preview"
+        || process.env.VERCEL_GIT_COMMIT_REF !== "codex/alpaca-paper-testing") return unavailable()
+    return readScreenerSnapshot(new URLSearchParams(), true, true)
+}
+
+async function readScreenerSnapshot(query: URLSearchParams, movers: boolean, publish: boolean) {
     const endpoint = process.env.NEXT_PUBLIC_SUPABASE_URL
     const secret = process.env.SUPABASE_SERVICE_ROLE_KEY
     if (!endpoint || !secret || new URL(endpoint).origin !== "https://kesloqtidckaanjtrzmb.supabase.co") return unavailable()
 
-    const query = new URL(req.url).searchParams
     try { if (!movers) selection(query) }
     catch { return failure(400, "invalid_screener_filter", "Enter a valid filter value.") }
     const db = createClient(endpoint, secret, { auth: { autoRefreshToken: false, persistSession: false } })
@@ -150,11 +161,11 @@ export async function readPrivateScreener(req: Request, movers: boolean) {
         if (!movers) return json({ rows: screenPrivateRows(rows, query), universeSize: rows.length,
             asOf: first.data.as_of, universeLabel: "IWB and IWM holdings" })
         const rankings = privateMarketMovers(rows)
-        const response = json({ ...rankings, sessionDate: first.data.session_date, asOf: first.data.as_of,
+        const response = json({ ...publishedRankings(rankings, publish), sessionDate: first.data.session_date, asOf: first.data.as_of,
             delayMinutes: first.data.feed === "delayed_sip" ? 15 : 0,
             session: screenerSession(now)?.day === first.data.session_date ? "intraday" : "closed",
             scope: { provider: `alpaca-${first.data.feed}`, volumeBasis: "alpaca-trading-day-feed",
-                symbols: rows.map(row => row.symbol) } })
+                ...(publish ? {} : { symbols: rows.map(row => row.symbol) }) } })
         const lengths = [rankings.mostActive.length, rankings.gainers.length, rankings.losers.length]
         if (lengths.every(length => length === 3)) return response
         if (lengths.some(length => length > 0)) partialMovers = response
@@ -172,7 +183,13 @@ export async function readPrivateScreener(req: Request, movers: boolean) {
     if (![rankings.mostActive, rankings.gainers, rankings.losers].every(group => group.length === 3)) {
         return partialMovers ?? unavailable()
     }
-    return json({ ...rankings, sessionDate: data.session_date, asOf: data.as_of, delayMinutes: 0, session: "closed",
+    return json({ ...publishedRankings(rankings, publish), sessionDate: data.session_date, asOf: data.as_of, delayMinutes: 0, session: "closed",
         scope: { provider: "alpaca-sip-weekly", volumeBasis: "completed-sip-week",
-            symbols: (data.payload as MoverRow[]).map(row => row.symbol) } })
+            ...(publish ? {} : { symbols: (data.payload as MoverRow[]).map(row => row.symbol) }) } })
+}
+
+function publishedRankings(rankings: ReturnType<typeof privateMarketMovers>, publish: boolean) {
+    if (!publish) return rankings
+    const { mostActive, gainers, losers } = rankings
+    return { mostActive, gainers, losers }
 }
