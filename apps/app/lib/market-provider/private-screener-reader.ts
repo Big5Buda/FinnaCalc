@@ -27,7 +27,7 @@ function selection(query: URLSearchParams, publicView = false) {
     if (caps.some(cap => !["large", "mid", "small"].includes(cap))) throw new Error("Invalid market-cap category")
     const period = query.get("changePeriod")
     const changeField = period === "6m" ? "change_pct_6m"
-        : (publicView && period === null ? "session_change_pct" : "change_pct_1m")
+        : (period === "1d" || (publicView && period === null) ? "session_change_pct" : "change_pct_1m")
     const volumeField = query.get("relativeVolumePeriod") === "6m" ? "relative_volume_6m" : "relative_volume_1m"
     const filters = [
         ["price", "price_usd"], ["change", changeField], ["volume", "volume"],
@@ -141,6 +141,22 @@ function screenerDatabase() {
 
 const completedSnapshot = (db: NonNullable<ReturnType<typeof screenerDatabase>>, kind: "daily" | "weekly") =>
     db.from("alpaca_screener_completed").select("session_date,as_of,payload").eq("kind", kind).maybeSingle()
+
+/** Publish only the nine ranked rows once the saved snapshot reaches the close. */
+export async function publicCompletedScreenMovers(now = Date.now()) {
+    if (screenerSession(now)) return null
+    const session = latestCompletedScreenerSession(now)
+    const db = screenerDatabase()
+    if (!session || !db) return null
+    const { data, error } = await completedSnapshot(db, "daily")
+    if (error || !data || data.session_date !== session.day || Date.parse(data.as_of) !== session.close
+        || !Array.isArray(data.payload) || data.payload.length !== 2000) return null
+    const { mostActive, gainers, losers } = privateMarketMovers(data.payload)
+    if (![mostActive, gainers, losers].every(rows => rows.length === 3)) return null
+    return { sessionDate: session.day, asOf: data.as_of, session: "closed", delayMinutes: 0,
+        scope: { provider: "completed-market-snapshot", volumeBasis: "completed-sip" },
+        mostActive, gainers, losers }
+}
 
 async function completedScreener(db: NonNullable<ReturnType<typeof screenerDatabase>>, query: URLSearchParams, publicView: boolean) {
     try { selection(query, publicView) }
