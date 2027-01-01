@@ -12,16 +12,6 @@ import { PageBar, PageBody } from "@/components/shell/surface"
 import { websiteReview } from "@/lib/website-review"
 import { PublicScreener } from "@/components/investing/public-research"
 
-/**
- * The screener, ported from DashboardScreenerView.swift and narrowed to what
- * the data can honestly support.
- *
- * Alpaca screens by activity, not fundamentals: the universe is the day's
- * most-active symbols, and the filters are the ones derivable from a snapshot.
- * Market cap, beta, dividend yield and sector filters went with the
- * fundamentals vendors — the page says so rather than showing controls that
- * quietly do nothing.
- */
 export default function ScreenerPage() {
     return websiteReview.useTradingView ? <PublicScreener /> : <OriginalScreenerPage />
 }
@@ -69,7 +59,7 @@ function OriginalScreenerPage() {
             <PageBody className="flex w-full max-w-6xl flex-col gap-5">
             <header className="flex flex-col gap-1">
                 <p className="text-sm text-muted-foreground">
-                    The day&rsquo;s most-active stocks, filtered on price, move and volume.
+                    Filter stocks from the latest completed trading session by price, price change and volume.
                 </p>
             </header>
 
@@ -98,11 +88,6 @@ function OriginalScreenerPage() {
             </section>
 
             {error && <Notice tone="error">{error}</Notice>}
-
-            <Notice tone="info">
-                Market cap, beta, dividend and sector filters need a fundamentals source, which this backend no
-                longer has. They&rsquo;re left out rather than shown as controls that do nothing.
-            </Notice>
 
             {loading ? (
                 <div className="h-40 animate-pulse rounded-xl bg-card" />
