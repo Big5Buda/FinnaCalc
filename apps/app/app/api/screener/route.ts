@@ -1,16 +1,13 @@
+import { unstable_cache } from "next/cache";
 import { NextRequest, NextResponse } from "next/server";
-import { companyNames } from "@/lib/investing/names";
-import { fetchQuotes, type LiveQuote } from "@/lib/quotes";
+import { forMarketBatch, MarketUnavailable, marketDatabase } from "@/lib/market-provider/acquisition";
+import { easternInstant, equityCalendarCovers, equityClock, equityCloseMinute, previousEquitySession } from "@/lib/market-provider/equity-sessions";
+import { evaluatePair, servedDailyRankings, type EvidenceRow } from "@/lib/market-provider/overnight-rankings";
 import { productionMarket } from "@/lib/market-provider/production";
-import { publicMarketMoverLists } from "@/lib/market-provider/public-market-movers";
-import { MarketUnavailable } from "@/lib/market-provider/acquisition";
 import { SECTOR_UNIVERSE } from "@/lib/investing/catalog";
-import type { MarketBar, MarketListing } from "@/lib/market-provider/contracts";
+import type { MarketBar } from "@/lib/market-provider/contracts";
 
-// Screen the public catalogue without querying the private screener dataset.
 export const dynamic = "force-dynamic";
-// The merged universe roughly doubles the upstream work and the payload, and
-// this route had no ceiling of its own while its siblings set 30.
 export const maxDuration = 30;
 
 export type ScreenerPreset = "actives" | "gainers" | "losers";
@@ -43,7 +40,10 @@ const UNSUPPORTED = [
     "industry",
 ];
 
-const PUBLIC_SYMBOLS = [...new Set(SECTOR_UNIVERSE.flatMap(sector => sector.stocks.map(stock => stock.symbol)))];
+const PUBLIC_CATALOGUE = new Map(SECTOR_UNIVERSE.flatMap(sector =>
+    sector.stocks.map(stock => [stock.symbol, stock.name] as const)));
+const PUBLIC_SYMBOLS = [...PUBLIC_CATALOGUE.keys()];
+const DAY = 86_400_000;
 
 function num(params: URLSearchParams, key: string): number | null {
     const raw = params.get(key);
@@ -52,16 +52,100 @@ function num(params: URLSearchParams, key: string): number | null {
     return Number.isFinite(value) ? value : null;
 }
 
-/** Mean volume of the completed sessions in a series, today's bar excluded. */
-function averageVolume(series: MarketBar[] | undefined): number | null {
-    if (!series || series.length < 2) return null;
-    const volumes = series
-        .slice(0, -1)
-        .map((bar) => bar.v)
-        .filter((v) => typeof v === "number" && v > 0);
-    if (volumes.length === 0) return null;
-    return volumes.reduce((sum, v) => sum + v, 0) / volumes.length;
+function publicRow(symbol: string, name: string, target: string, evidence: EvidenceRow["evidence"],
+    series: MarketBar[]): ScreenerRow {
+    const { close, priorClose, volume } = evidence;
+    const previousVolumes = series.filter(bar => {
+        const day = bar.t.slice(0, 10);
+        return day < target && equityCloseMinute(day) !== null && Number.isFinite(bar.v) && bar.v >= 0;
+    }).map(bar => bar.v);
+    const average = previousVolumes.length ? previousVolumes.reduce((sum, value) => sum + value, 0) / previousVolumes.length : null;
+    return { symbol, company: name, exchange: "", price: close, change: close - priorClose,
+        changePct: (close / priorClose - 1) * 100, volume, avgVolume: average,
+        relVolume: average && average > 0 ? volume / average : null,
+        dayHigh: null, dayLow: null, prevClose: priorClose };
 }
+
+async function completedScreen(now: number) {
+    const today = equityClock(now);
+    if (!equityCalendarCovers(today.day)) throw new MarketUnavailable("capacity");
+    const close = equityCloseMinute(today.day);
+    const latest = close !== null && today.minute >= close + 30 ? today.day : previousEquitySession(today.day);
+    if (!latest) throw new MarketUnavailable("capacity");
+    const start = new Date(Date.parse(latest) - 32 * DAY);
+    const market = productionMarket();
+    const cached = await market.cachedHistory(PUBLIC_SYMBOLS, "1Day", start, 30, "split");
+    const history = new Map<string, MarketBar[]>();
+    cached.forEach((reading, index) => {
+        if (reading) history.set(PUBLIC_SYMBOLS[index], reading.series);
+    });
+
+    // Reuse the already-approved public-provider cohort when present. This RPC
+    // reads Finazon's evidence, not the private Screener or its symbol universe.
+    const db = marketDatabase();
+    const approved = await servedDailyRankings(db).catch(() => null);
+    const priorSession = previousEquitySession(latest);
+    if (db && approved && (approved.sessionDate === latest || approved.sessionDate === priorSession)) {
+        const evidence = await db("market_ranking_evidence", { p_target: approved.sessionDate })
+            .catch(() => null) as EvidenceRow[] | null;
+        if (evidence?.length) {
+            // The approved snapshot defines the exact measured cohort.
+            const approvedSymbols = new Set(approved.scope.symbols);
+            const measured = evidence.filter(row => approvedSymbols.has(row.symbol));
+            if (measured.length === approvedSymbols.size && measured.length >= PUBLIC_SYMBOLS.length) {
+                const histories = new Map<string, MarketBar[]>();
+                for (let i = 0; i < measured.length; i += 120) {
+                    const batch = measured.slice(i, i + 120);
+                    const readings = await market.cachedHistory(batch.map(row => row.symbol), "1Day", start, 30, "split");
+                    readings.forEach((reading, index) => {
+                        if (reading) histories.set(batch[index].symbol, reading.series);
+                    });
+                }
+                return { asOf: approved.asOf, rows: measured.map(row =>
+                    publicRow(row.symbol, row.name, approved.sessionDate, row.evidence, histories.get(row.symbol) ?? [])) };
+            }
+        }
+    }
+
+    function ranked(target: string) {
+        const prior = previousEquitySession(target);
+        if (!prior) return [];
+        return PUBLIC_SYMBOLS.flatMap(symbol => {
+            const series = history.get(symbol) ?? [];
+            const pair = evaluatePair(series, prior, target);
+            return pair.kind === "done" ? [publicRow(symbol, PUBLIC_CATALOGUE.get(symbol)!, target, pair.evidence, series)] : [];
+        });
+    }
+
+    // On a cold catalogue, reuse the same acquisition keys and shared
+    // quota as the public stock charts. A partial refresh may not displace
+    // broader results from the previous completed session.
+    const needsLatest = PUBLIC_SYMBOLS.filter(symbol =>
+        !history.get(symbol)?.some(bar => bar.t.slice(0, 10) === latest));
+    await forMarketBatch(needsLatest, async symbol => {
+        if (Date.now() - now > 20_000) return;
+        try {
+            const reading = await market.history(symbol, "1Day", start, 30, "split");
+            history.set(symbol, reading.series);
+        } catch (error) {
+            if (!(error instanceof MarketUnavailable)) throw error;
+        }
+    });
+
+    const minimum = Math.ceil(PUBLIC_SYMBOLS.length / 2);
+    let target: string | null = latest;
+    for (let attempts = 0; target && attempts < 3; attempts++, target = previousEquitySession(target)) {
+        const rows = ranked(target);
+        const end = equityCloseMinute(target);
+        const stamp = end === null ? null : easternInstant(target, end);
+        if (rows.length >= minimum && stamp !== null) return { rows, asOf: new Date(stamp).toISOString() };
+    }
+    throw new MarketUnavailable("capacity");
+}
+
+const screenSnapshot = unstable_cache(
+    () => completedScreen(Date.now()), ["public-completed-screener-v1"], { revalidate: 120 },
+);
 
 export async function GET(request: NextRequest) {
     const params = request.nextUrl.searchParams;
@@ -93,56 +177,7 @@ export async function GET(request: NextRequest) {
     const asked = UNSUPPORTED.filter((key) => params.get(key));
 
     try {
-        const start = new Date(Date.now() - 32 * 86400_000);
-        const candidates = PUBLIC_SYMBOLS;
-        const quotes = new Map<string, LiveQuote>();
-        const listings = new Map<string, MarketListing>();
-        const historyBySymbol = new Map<string, MarketBar[]>();
-        try {
-            for (let offset = 0; offset < candidates.length; offset += 120) {
-                const page = candidates.slice(offset, offset + 120);
-                const [readings, history] = await Promise.all([
-                    fetchQuotes(page, "none"), productionMarket().cachedDaily(page, start, 25),
-                ]);
-                for (const [symbol, row] of readings.quotes) quotes.set(symbol, row);
-                for (const [symbol, row] of readings.listings) listings.set(symbol, row);
-                for (const [index, row] of history.entries()) if (row) historyBySymbol.set(page[index], row);
-            }
-        } catch (error) {
-            if (!(error instanceof MarketUnavailable)) throw error;
-        }
-
-        let universeLabel = "Tracked U.S. stocks with available public market data";
-        const measured = candidates.filter(symbol => quotes.get(symbol)?.isStale === false);
-        let asOf = measured.map(symbol => quotes.get(symbol)!.asOf).sort()[0];
-        let available: ScreenerRow[];
-        if (measured.length) {
-            const resolvedNames = await companyNames(measured);
-            available = measured.map(symbol => {
-                const quote = quotes.get(symbol)!;
-                const { price, change, changePct } = quote;
-                const snapshot = quote.reading.observation;
-                const volume = snapshot.volume;
-                const avgVolume = averageVolume(historyBySymbol.get(symbol));
-                const relVolume = volume !== null && avgVolume !== null && avgVolume > 0 ? volume / avgVolume : null;
-                const asset = listings.get(symbol);
-                return { symbol, company: resolvedNames[symbol] ?? asset?.name ?? symbol, exchange: asset?.exchange ?? "",
-                    price, change, changePct, volume, avgVolume, relVolume,
-                    dayHigh: snapshot.high, dayLow: snapshot.low, prevClose: snapshot.previousClose };
-            });
-        } else {
-            const movers = await publicMarketMoverLists();
-            if (!movers) throw new MarketUnavailable("capacity");
-            const entries = new Map([...movers.mostActive, ...movers.gainers, ...movers.losers].map(row => [row.symbol, row]));
-            if (!entries.size) throw new MarketUnavailable("capacity");
-            asOf = movers.asOf;
-            universeLabel = "Published Market Movers while public quotes are unavailable";
-            available = [...entries.values()].map(row => ({
-                symbol: row.symbol, company: row.name ?? row.symbol, exchange: "", price: row.price, change: null,
-                changePct: row.changePct, volume: row.volume, avgVolume: null, relVolume: null,
-                dayHigh: null, dayLow: null, prevClose: null,
-            }));
-        }
+        const { rows: available, asOf } = await screenSnapshot();
 
         const rows = available.filter(({ price, volume, changePct, relVolume }) => {
             if (!merged && (
@@ -190,10 +225,11 @@ export async function GET(request: NextRequest) {
             // one field, which would empty the screen instead of one label.
             preset: merged ? null : preset,
             universeSize: available.length,
-            universeLabel,
+            universeLabel: "Tracked U.S. stocks · completed trading session",
+            volumeBasis: "completed-public",
             asOf,
             ...(asked.length > 0 ? { unsupported: asked } : {}),
-        });
+        }, { headers: { "Cache-Control": "public, max-age=60" } });
     } catch (error) {
         const status = error instanceof MarketUnavailable ? 503 : 500;
         return NextResponse.json({
