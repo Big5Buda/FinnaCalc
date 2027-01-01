@@ -3,10 +3,10 @@ import { companyNames } from "@/lib/investing/names";
 import { fetchQuotes, type LiveQuote } from "@/lib/quotes";
 import { productionMarket } from "@/lib/market-provider/production";
 import { MarketUnavailable } from "@/lib/market-provider/acquisition";
-import { marketRankings } from "@/lib/market-provider/supplemental";
+import { SECTOR_UNIVERSE } from "@/lib/investing/catalog";
 import type { MarketBar, MarketListing } from "@/lib/market-provider/contracts";
 
-// Keep the activity-based universe and ordering for a compatible ranked feed.
+// Screen the public catalogue without querying the private screener dataset.
 export const dynamic = "force-dynamic";
 // The merged universe roughly doubles the upstream work and the payload, and
 // this route had no ceiling of its own while its siblings set 30.
@@ -42,8 +42,7 @@ const UNSUPPORTED = [
     "industry",
 ];
 
-/** How many symbols a preset pulls before filtering. */
-const UNIVERSE = 100;
+const PUBLIC_SYMBOLS = [...new Set(SECTOR_UNIVERSE.flatMap(sector => sector.stocks.map(stock => stock.symbol)))];
 
 function num(params: URLSearchParams, key: string): number | null {
     const raw = params.get(key);
@@ -90,50 +89,11 @@ export async function GET(request: NextRequest) {
             ? (sortParam as SortKey)
             : null;
     const ascending = params.get("dir") === "asc";
-    // A ranking has to see every row before it can pick a top, so the early
-    // break below is only safe when the universe already arrives in order.
-    const rankHere = merged || sortKey !== null;
-
     const asked = UNSUPPORTED.filter((key) => params.get(key));
 
     try {
-        const { mostActives, movers } = marketRankings();
-        const symbols: string[] = [];
-        if (merged) {
-            // One extra upstream call, not two: a single movers request
-            // already returns both sides, and the preset branch below has
-            // always thrown one of them away.
-            const [actives, both] = await Promise.all([
-                mostActives(UNIVERSE, "volume"),
-                movers(50),
-            ]);
-            const seen = new Set<string>();
-            for (const entry of [...actives, ...both.gainers, ...both.losers]) {
-                if (entry.symbol && !seen.has(entry.symbol)) {
-                    seen.add(entry.symbol);
-                    symbols.push(entry.symbol);
-                }
-            }
-        } else if (preset === "actives") {
-            symbols.push(...(await mostActives(UNIVERSE, "volume")).map(entry => entry.symbol));
-        } else {
-            const { gainers, losers } = await movers(50);
-            symbols.push(...(preset === "gainers" ? gainers : losers).map(entry => entry.symbol));
-        }
-        if (symbols.length === 0) {
-            return NextResponse.json({
-                rows: [],
-                preset: merged ? null : preset,
-                universeSize: 0,
-                unsupported: asked,
-            });
-        }
-
-        // Ranking is only meaningful against the complete ranked feed. A
-        // cold/partial enrichment must never be sold as a smaller screener.
         const start = new Date(Date.now() - 32 * 86400_000);
-        const candidates = [...new Set(symbols)];
-        if (candidates.length > 200) throw new MarketUnavailable("capacity");
+        const candidates = PUBLIC_SYMBOLS;
         const quotes = new Map<string, LiveQuote>();
         const listings = new Map<string, MarketListing>();
         const historyBySymbol = new Map<string, MarketBar[]>();
@@ -146,18 +106,21 @@ export async function GET(request: NextRequest) {
             for (const [symbol, row] of readings.listings) listings.set(symbol, row);
             for (const [index, row] of history.entries()) if (row) historyBySymbol.set(page[index], row);
         }
-        if (candidates.some(symbol => !quotes.has(symbol) || quotes.get(symbol)?.isStale
-            || (relVolumeMin !== null || sortKey === "relVolume") && !historyBySymbol.has(symbol))) {
-            throw new MarketUnavailable("capacity");
-        }
+        const measured = candidates.filter(symbol => quotes.get(symbol)?.isStale === false);
+        if (!measured.length) throw new MarketUnavailable("capacity");
         const resolvedNames = await companyNames(candidates);
 
         const rows: ScreenerRow[] = [];
-        for (const symbol of symbols) {
+        for (const symbol of measured) {
             const quote = quotes.get(symbol)!;
             const { price, change, changePct } = quote;
             const snapshot = quote.reading.observation;
             const volume = snapshot.volume;
+            if (!merged && (
+                (preset === "gainers" && !(changePct !== null && changePct > 0))
+                || (preset === "losers" && !(changePct !== null && changePct < 0))
+                || (preset === "actives" && !(volume !== null && volume > 0))
+            )) continue;
             const avgVolume = averageVolume(historyBySymbol.get(symbol));
             const relVolume =
                 volume !== null && avgVolume !== null && avgVolume > 0 ? volume / avgVolume : null;
@@ -187,11 +150,6 @@ export async function GET(request: NextRequest) {
                 dayLow: snapshot.low,
                 prevClose: snapshot.previousClose,
             });
-            // A preset's own order is its ranking, so the first `limit` rows
-            // that clear the filters are the top of it and the rest of the
-            // universe cannot beat them. The merge has no inherent order, so
-            // it has to see every row before it can pick a top.
-            if (!rankHere && rows.length >= limit) break;
         }
 
         if (sortKey === "symbol") {
@@ -208,7 +166,11 @@ export async function GET(request: NextRequest) {
                 if (right === null) return -1;
                 return (ascending ? 1 : -1) * (left - right);
             });
-        } else if (merged) {
+        } else if (!merged && preset === "gainers") {
+            rows.sort((a, b) => b.changePct! - a.changePct!);
+        } else if (!merged && preset === "losers") {
+            rows.sort((a, b) => a.changePct! - b.changePct!);
+        } else {
             rows.sort((a, b) => (b.volume ?? 0) - (a.volume ?? 0));
         }
 
@@ -219,8 +181,9 @@ export async function GET(request: NextRequest) {
             // unrecognized value throws on the WHOLE response rather than on
             // one field, which would empty the screen instead of one label.
             preset: merged ? null : preset,
-            universeSize: symbols.length,
-            asOf: new Date().toISOString(),
+            universeSize: measured.length,
+            universeLabel: "Tracked U.S. stocks with available public market data",
+            asOf: measured.map(symbol => quotes.get(symbol)!.asOf).sort()[0],
             ...(asked.length > 0 ? { unsupported: asked } : {}),
         });
     } catch (error) {
@@ -228,7 +191,7 @@ export async function GET(request: NextRequest) {
         return NextResponse.json({
             rows: [],
             preset: merged ? null : preset,
-            error: "Full-market screener data is unavailable.",
+            error: "Screener data is unavailable.",
         }, { status, headers: { "Cache-Control": "no-store" } });
     }
 }
