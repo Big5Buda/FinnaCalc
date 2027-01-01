@@ -22,10 +22,12 @@ const unavailable = () => failure(503, "market_data_unavailable", "Market data i
 const name = (row: { symbol: string }) => symbolProfile(row.symbol)?.name ?? row.symbol
 const compareTicker = (a: Row, b: Row) => a.symbol.localeCompare(b.symbol)
 
-function selection(query: URLSearchParams) {
+function selection(query: URLSearchParams, publicView = false) {
     const caps = (query.get("cap") ?? "").split(",").filter(Boolean)
     if (caps.some(cap => !["large", "mid", "small"].includes(cap))) throw new Error("Invalid market-cap category")
-    const changeField = query.get("changePeriod") === "6m" ? "change_pct_6m" : "change_pct_1m"
+    const period = query.get("changePeriod")
+    const changeField = period === "6m" ? "change_pct_6m"
+        : (publicView && period === null ? "session_change_pct" : "change_pct_1m")
     const volumeField = query.get("relativeVolumePeriod") === "6m" ? "relative_volume_6m" : "relative_volume_1m"
     const filters = [
         ["price", "price_usd"], ["change", changeField], ["volume", "volume"],
@@ -41,18 +43,24 @@ function selection(query: URLSearchParams) {
     const limits = filters.map(([parameter, field]) => ({
         field, min: readBound(parameter + "MoreThan"), max: readBound(parameter + "LowerThan"),
     }))
-    const requestedSort = query.get("sort")
+    const preset = publicView ? query.get("preset") : null
+    const byMove = preset === "gainers" || preset === "losers"
+    const requestedSort = query.get("sort") ?? (byMove ? "changePct" : null)
     const sort: typeof filters[number][1] = requestedSort === "changePct" ? changeField
         : filters.find(([field]) => field === requestedSort)?.[1] ?? "volume"
-    return { caps, limits, sort, changeField, volumeField, ascending: query.get("dir") === "asc",
+    const ascending = (query.get("dir") ?? (preset === "losers" ? "asc" : "desc")) === "asc"
+    return { caps, limits, sort, changeField, volumeField, ascending, preset,
         bySymbol: query.get("sort") === "symbol",
         active: caps.length > 0 || limits.some(limit => limit.min !== null || limit.max !== null) } as const
 }
 
-export function screenPrivateRows(rows: Row[], query: URLSearchParams) {
-    const { caps, limits, sort, changeField, volumeField, ascending, bySymbol, active } = selection(query)
-    if (!active) return []
+export function screenPrivateRows(rows: Row[], query: URLSearchParams, publicView = false) {
+    const { caps, limits, sort, changeField, volumeField, ascending, bySymbol, active, preset } = selection(query, publicView)
+    if (!active && (!publicView || query.get("snapshot") === "completed")) return []
     return rows.filter(row => {
+        if (preset === "actives" && !(row.volume !== null && row.volume > 0)) return false
+        if (preset === "gainers" && !(row[changeField] !== null && row[changeField] > 0)) return false
+        if (preset === "losers" && !(row[changeField] !== null && row[changeField] < 0)) return false
         if (caps.length && !caps.includes(row.market_cap_category ?? "")) return false
         return limits.every(({ field, min, max }) => {
             if (min === null && max === null) return true
@@ -124,25 +132,45 @@ export function readPublicMarketMovers(req: Request) {
     return readScreenerSnapshot(new URLSearchParams(), true, true)
 }
 
-async function readScreenerSnapshot(query: URLSearchParams, movers: boolean, publish: boolean) {
+function screenerDatabase() {
     const endpoint = process.env.NEXT_PUBLIC_SUPABASE_URL
     const secret = process.env.SUPABASE_SERVICE_ROLE_KEY
-    if (!endpoint || !secret || new URL(endpoint).origin !== "https://kesloqtidckaanjtrzmb.supabase.co") return unavailable()
+    if (!endpoint || !secret || new URL(endpoint).origin !== "https://kesloqtidckaanjtrzmb.supabase.co") return null
+    return createClient(endpoint, secret, { auth: { autoRefreshToken: false, persistSession: false } })
+}
+
+const completedSnapshot = (db: NonNullable<ReturnType<typeof screenerDatabase>>, kind: "daily" | "weekly") =>
+    db.from("alpaca_screener_completed").select("session_date,as_of,payload").eq("kind", kind).maybeSingle()
+
+async function completedScreener(db: NonNullable<ReturnType<typeof screenerDatabase>>, query: URLSearchParams, publicView: boolean) {
+    try { selection(query, publicView) }
+    catch { return failure(400, "invalid_screener_filter", "Enter a valid filter value.") }
+    const { data, error } = await completedSnapshot(db, "daily")
+    const now = Date.now()
+    if (error || !data || !isCurrentCompletedSnapshot(data.session_date, now)
+        || !Array.isArray(data.payload) || data.payload.length !== 2000) return unavailable()
+    const rows = screenPrivateRows(data.payload, query, publicView)
+    const limit = Number(query.get("limit"))
+    const limitRequested = Number.isSafeInteger(limit) && limit > 0
+    const cap = publicView && limitRequested ? Math.min(limit, 100)
+        : (publicView && query.get("snapshot") !== "completed" ? 60 : rows.length)
+    return json({ rows: rows.slice(0, cap), universeSize: data.payload.length, asOf: data.as_of, volumeBasis: "completed-sip",
+        ...(publicView ? { universeLabel: "Tracked U.S. stocks · completed trading session" } : {}) })
+}
+
+export async function readPublicCompletedScreener(req: Request) {
+    const db = screenerDatabase()
+    return db ? completedScreener(db, new URL(req.url).searchParams, true) : unavailable()
+}
+
+async function readScreenerSnapshot(query: URLSearchParams, movers: boolean, publish: boolean) {
+    const db = screenerDatabase()
+    if (!db) return unavailable()
+    if (!movers && query.get("snapshot") === "completed") return completedScreener(db, query, false)
 
     try { if (!movers) selection(query) }
     catch { return failure(400, "invalid_screener_filter", "Enter a valid filter value.") }
-    const db = createClient(endpoint, secret, { auth: { autoRefreshToken: false, persistSession: false } })
-    const completed = (kind: "daily" | "weekly") => db.from("alpaca_screener_completed")
-        .select("session_date,as_of,payload").eq("kind", kind).maybeSingle()
     const now = Date.now()
-    if (!movers && query.get("snapshot") === "completed") {
-        const { data, error } = await completed("daily")
-        if (error || !data || !isCurrentCompletedSnapshot(data.session_date, now)
-            || !Array.isArray(data.payload) || data.payload.length !== 2000) return unavailable()
-        return json({ rows: screenPrivateRows(data.payload, query), universeSize: data.payload.length,
-            asOf: data.as_of, volumeBasis: "completed-sip" })
-    }
-
     const snapshot = () => db.from("alpaca_screener_snapshot").select("session_date,as_of,feed").single()
     let partialMovers: Response | undefined
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -173,7 +201,7 @@ async function readScreenerSnapshot(query: URLSearchParams, movers: boolean, pub
     }
     if (!movers) return unavailable()
 
-    const { data, error } = await completed("weekly")
+    const { data, error } = await completedSnapshot(db, "weekly")
     const age = now - Date.parse(data?.as_of ?? "")
     // Keep an earlier completed week available during a missed weekend run.
     if (error || !data || !(age >= 0 && age < 14 * 86400_000) || !Array.isArray(data.payload)) {

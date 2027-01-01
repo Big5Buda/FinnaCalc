@@ -1,68 +1,70 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest"
-import type { NextRequest } from "next/server"
 
-const { cachedHistory, history } = vi.hoisted(() => ({ cachedHistory: vi.fn(), history: vi.fn() }))
-vi.mock("next/server", () => ({ NextResponse: Response }))
-vi.mock("next/cache", () => ({ unstable_cache: (load: () => unknown) => load }))
-vi.mock("@/lib/market-provider/production", () => ({ productionMarket: () => ({ cachedHistory, history }) }))
-vi.mock("@/lib/market-provider/acquisition", async importOriginal => ({
-    ...await importOriginal<typeof import("@/lib/market-provider/acquisition")>(),
-    marketDatabase: () => null,
+const { completed, verifyUser } = vi.hoisted(() => ({ completed: vi.fn(), verifyUser: vi.fn() }))
+vi.mock("@supabase/supabase-js", () => ({ createClient: () => ({
+    from: (table: string) => ({
+        select: (projection: string) => ({
+            eq: (field: string, kind: string) => ({
+                maybeSingle: () => completed(table, projection, field, kind),
+            }),
+        }),
+    }),
+}) }))
+vi.mock("@/lib/alpaca/deps", () => ({
+    defaultAlpacaDeps: () => ({ config: {}, verifyUser }),
+    json: (data: unknown) => Response.json(data),
+    failure: (status: number, error: string) => Response.json({ error }, { status }),
 }))
+
 import { GET } from "../route"
+import { readPrivateScreener } from "@/lib/market-provider/private-screener-reader"
 
-function request(query: string, signedIn = false) {
-    return { nextUrl: new URL("https://finnacalc.com/api/screener?" + query),
-        headers: new Headers(signedIn ? { Authorization: "Bearer example" } : {}) } as NextRequest
+function request(query: string, headers?: HeadersInit) {
+    return new Request("https://finnacalc.com/api/screener?" + query, { headers })
 }
 
-function reading(price: number, previous: number, volume: number) {
-    return { series: [
-        { t: "2026-12-29T00:00:00Z", c: previous, v: 100 },
-        { t: "2026-12-30T00:00:00Z", c: previous, v: 200 },
-        { t: "2026-12-31T00:00:00Z", c: price, v: volume },
-    ] }
-}
+const rows = Array.from({ length: 2000 }, (_, i) => ({
+    symbol: "T" + String(i).padStart(4, "0"), market_cap_category: i % 2 ? "mid" : "large",
+    price_usd: i + 1, volume: i + 1, session_change_pct: 4, change_pct_1m: -5, change_pct_6m: 10,
+    relative_volume_1m: 2, relative_volume_6m: 0.5, eps_ttm_usd: 2, pe_ttm: 20,
+    internalMarker: "never returned",
+}))
 
 beforeEach(() => {
     vi.useFakeTimers()
     vi.setSystemTime(new Date("2027-01-01T18:00:00Z"))
-    cachedHistory.mockImplementation(async (symbols: string[]) => symbols.map(symbol => {
-        if (symbol === "AAPL") return reading(120, 110, 300)
-        if (symbol === "MSFT") return reading(250, 260, 400)
-        return reading(40, 41, 100)
-    }))
-    history.mockResolvedValue({ series: [] })
+    vi.stubEnv("NEXT_PUBLIC_SUPABASE_URL", "https://kesloqtidckaanjtrzmb.supabase.co")
+    vi.stubEnv("SUPABASE_SERVICE_ROLE_KEY", "test")
+    completed.mockResolvedValue({ data: { session_date: "2026-12-31", as_of: "2026-12-31T21:00:00Z", payload: rows } })
+    verifyUser.mockResolvedValue("owner")
 })
-afterEach(() => vi.useRealTimers())
-
-it("screens the broader public catalogue with identical results for signed-in and anonymous requests", async () => {
-    const query = "priceMoreThan=100&sort=volume&dir=desc"
-    const response = await GET(request(query))
-    expect(response.status).toBe(200)
-    const data = await response.json()
-    expect(data.rows.map((row: { symbol: string }) => row.symbol)).toEqual(["MSFT", "AAPL"])
-    expect(data.universeSize).toBeGreaterThan(60)
-    expect(data.asOf).toBe("2026-12-31T21:00:00.000Z")
-    expect(await (await GET(request(query, true))).json()).toEqual(data)
+afterEach(() => {
+    vi.unstubAllEnvs()
+    vi.useRealTimers()
+    vi.resetAllMocks()
 })
 
-it("filters gainers and calculates relative volume from prior sessions only", async () => {
-    const data = await (await GET(request("preset=gainers&relVolumeMoreThan=1.9"))).json()
-    expect(data.rows).toMatchObject([{ symbol: "AAPL", relVolume: 2 }])
-    expect(await (await GET(request("preset=gainers&relVolumeMoreThan=2.1"))).json()).toMatchObject({ rows: [] })
+it("screens one overnight Supabase cohort for guests, signed-in viewers and the owner", async () => {
+    const query = "snapshot=completed&cap=mid&changeMoreThan=1&changePeriod=6m&priceLowerThan=5&relVolumeMoreThan=1&sort=price&dir=asc"
+    const anonymous = await (await GET(request(query))).json()
+    expect(verifyUser).not.toHaveBeenCalled()
+    const signedIn = await (await GET(request(query, { Authorization: "Bearer example" }))).json()
+    expect(anonymous).toEqual(signedIn)
+    const owner = await (await readPrivateScreener(request(query), false)).json()
+    expect(anonymous.rows).toEqual(owner.rows)
+    expect(anonymous.rows.map((row: { symbol: string }) => row.symbol)).toEqual(["T0001", "T0003"])
+    expect(anonymous).toMatchObject({ universeSize: 2000, volumeBasis: "completed-sip" })
+    expect(anonymous.rows[0]).not.toHaveProperty("internalMarker")
+    expect(completed).toHaveBeenCalledWith("alpaca_screener_completed", "session_date,as_of,payload", "kind", "daily")
 })
 
-it("recovers a cold public history cache through the public history source", async () => {
-    cachedHistory.mockImplementationOnce(async (symbols: string[]) => symbols.map(() => null))
-    history.mockResolvedValueOnce(reading(300, 250, 800)).mockResolvedValue(reading(40, 41, 100))
-    const response = await GET(request("sort=price&dir=desc&limit=1"))
-    expect(response.status).toBe(200)
-    expect(await response.json()).toMatchObject({ rows: [{ price: 300 }] })
+it("keeps legacy requests on completed data and applies the requested display limit", async () => {
+    const result = await (await GET(request("snapshot=intraday&preset=gainers&sort=volume&limit=1"))).json()
+    expect(result.rows).toMatchObject([{ symbol: "T1999", changePct: 4, volume: 2000 }])
+    expect(completed).toHaveBeenCalledWith("alpaca_screener_completed", "session_date,as_of,payload", "kind", "daily")
 })
 
-it("reports an actual outage when public data cannot cover the catalogue", async () => {
-    cachedHistory.mockImplementationOnce(async (symbols: string[]) => symbols.map(() => null))
-    history.mockResolvedValue({ series: [] })
+it("does not substitute another dataset if the saved snapshot is incomplete", async () => {
+    completed.mockResolvedValue({ data: { session_date: "2026-12-31", payload: rows.slice(0, 9) } })
     expect((await GET(request(""))).status).toBe(503)
 })
