@@ -1,10 +1,13 @@
 import { beforeEach, expect, it, vi } from "vitest"
 import type { NextRequest } from "next/server"
 
-const { fetchQuotes, cachedDaily } = vi.hoisted(() => ({ fetchQuotes: vi.fn(), cachedDaily: vi.fn() }))
+const { fetchQuotes, cachedDaily, publicMarketMoverLists } = vi.hoisted(() => ({
+    fetchQuotes: vi.fn(), cachedDaily: vi.fn(), publicMarketMoverLists: vi.fn(),
+}))
 vi.mock("next/server", () => ({ NextResponse: Response }))
 vi.mock("@/lib/quotes", () => ({ fetchQuotes }))
 vi.mock("@/lib/market-provider/production", () => ({ productionMarket: () => ({ cachedDaily }) }))
+vi.mock("@/lib/market-provider/public-market-movers", () => ({ publicMarketMoverLists }))
 vi.mock("@/lib/investing/names", () => ({ companyNames: async () => ({}) }))
 import { GET } from "../route"
 
@@ -45,4 +48,19 @@ it("filters gainers and treats missing relative volume as unknown", async () => 
     expect(gainers.rows.map((row: { symbol: string }) => row.symbol)).toEqual(["AAPL"])
     const volume = await (await GET(request("relVolumeMoreThan=1"))).json()
     expect(volume.rows).toEqual([])
+})
+
+it("can screen published Market Movers during a public quote outage", async () => {
+    fetchQuotes.mockResolvedValue({ quotes: new Map(), listings: new Map() })
+    const winner = { symbol: "UP", name: "Up", price: 10, volume: 400, changePct: 3 }
+    const loser = { symbol: "DOWN", name: "Down", price: 20, volume: 800, changePct: -2 }
+    publicMarketMoverLists.mockResolvedValue({ asOf: "2026-12-31T21:00:00Z",
+        mostActive: [loser], gainers: [winner], losers: [loser] })
+    const response = await GET(request("priceLowerThan=15"))
+    expect(response.status).toBe(200)
+    expect(await response.json()).toMatchObject({
+        universeSize: 2, asOf: "2026-12-31T21:00:00Z",
+        universeLabel: "Published Market Movers while public quotes are unavailable",
+        rows: [{ symbol: "UP", relVolume: null }],
+    })
 })
