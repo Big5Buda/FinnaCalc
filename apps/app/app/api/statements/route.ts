@@ -188,6 +188,7 @@ function unitsOf(node: any, currency?: string): Fact[] {
     if (currency) {
         if (units[currency]) return units[currency];
         if (units[`${currency}/shares`]) return units[`${currency}/shares`];
+        return [];
     }
     const longest = (list: string[]) =>
         list.sort((a, b) => units[b].length - units[a].length)[0];
@@ -581,6 +582,28 @@ function instantSeries(facts: Record<string, any>, tags: string[], ends: Set<str
     return merged;
 }
 
+/** Cash-flow facts are usually year-to-date. Subtract only comparable periods
+ * within one tag and fiscal year, with the same start and reporting currency. */
+function quarterlyCashFlow(facts: Record<string, any>, tags: string[], currency: string,
+    quarter: Quarter, priorEnd: string | undefined) {
+    if (quarter.fp !== "Q1" && !priorEnd) return null;
+    for (const tag of tags) {
+        const values = unitsOf(facts[tag], currency).filter(fact => fact.start && Number.isFinite(fact.val));
+        const expectedDays = Number(quarter.fp.slice(1)) * 91;
+        const current = values.filter(fact => fact.end === quarter.end
+            && (quarter.fp === "Q4" ? isAnnualForm(fact) : isQuarterlyForm(fact))
+            && Math.abs(daysBetween(fact.start!, fact.end) - expectedDays) <= 24)
+            .sort((a, b) => (b.filed ?? "").localeCompare(a.filed ?? ""))[0];
+        if (!current) continue;
+        if (quarter.fp === "Q1") return current.val;
+        const prior = values.filter(fact => fact.start === current.start && fact.end === priorEnd
+            && isQuarterlyForm(fact) && (fact.filed ?? "") <= (current.filed ?? ""))
+            .sort((a, b) => (b.filed ?? "").localeCompare(a.filed ?? ""))[0];
+        if (prior) return current.val - prior.val;
+    }
+    return null;
+}
+
 /**
  * Quarters and their rows.
  *
@@ -596,6 +619,7 @@ function quarterlyReport(
     currency: string,
     income: Row[],
     balance: Row[],
+    cashflow: Row[],
 ) {
     const flows = pick(income, QUARTERLY_FLOW_LABELS);
     const ratios = pick(income, QUARTERLY_RATIO_LABELS);
@@ -609,12 +633,21 @@ function quarterlyReport(
     // ending 2025-12-27 rolls into the year that closes in September 2026.
     const closesByDate = [...closes.entries()].sort((a, b) => (a[1] < b[1] ? -1 : 1));
     const byYear = new Map<number, Map<QuarterPart, string>>();
+    const latestClose = closesByDate.at(-1);
     for (const [end, { fp }] of calendar) {
         const close = closesByDate.find(([, date]) => date >= end);
-        if (!close) continue;
-        const bucket = byYear.get(close[0]) ?? new Map<QuarterPart, string>();
+        let year = close?.[0];
+        if (year === undefined && latestClose) {
+            // The new fiscal year has no annual filing yet. A discrete
+            // quarter must still line up with the last verified annual close.
+            const elapsed = daysBetween(latestClose[1], end);
+            const expected = Number(fp.slice(1)) * 91;
+            if (Math.abs(elapsed - expected) <= 24) year = latestClose[0] + 1;
+        }
+        if (year === undefined) continue;
+        const bucket = byYear.get(year) ?? new Map<QuarterPart, string>();
         bucket.set(fp, end);
-        byYear.set(close[0], bucket);
+        byYear.set(year, bucket);
     }
 
     // The fiscal year a quarter is LABELLED with has to be the one it rolls
@@ -758,9 +791,22 @@ function quarterlyReport(
         return { label, values: shown.map((quarter) => balances.get(quarter.end) ?? null) };
     });
 
+    const priorPart = { Q1: null, Q2: "Q1", Q3: "Q2", Q4: "Q3" } as const;
+    const cashRows = cashflow.map(([label, tags]) => ({
+        label,
+        values: shown.map(quarter => {
+            const preceding = priorPart[quarter.fp];
+            const priorEnd = preceding ? byYear.get(quarter.fy)?.get(preceding) : undefined;
+            const value = quarterlyCashFlow(facts, tags, currency, quarter, priorEnd);
+            return value !== null && value < 0 && ["Capital expenditure", "Dividends paid", "Share buybacks"].includes(label)
+                ? null : value;
+        }),
+    }));
+
     const quarterlyStatements = [
         { name: "Income statement", rows: [...flowRows, ...ratioRows] },
         { name: "Balance sheet", rows: instantRows },
+        { name: "Cash flow", rows: cashRows },
     ]
         .map((statement) => ({
             name: statement.name,
@@ -842,6 +888,9 @@ export async function GET(req: NextRequest) {
     if (companyFacts.status !== "ok") return empty(symbol, reportOf(companyFacts));
 
     const doc = companyFacts.data;
+    if (String(doc?.cik).padStart(10, "0") !== cik.data) {
+        return empty(symbol, { status: "unavailable", reason: "The SEC response could not be matched to this issuer." });
+    }
     const taxonomy = pickTaxonomy(doc);
     if (!taxonomy) {
         return empty(symbol, {
@@ -883,7 +932,7 @@ export async function GET(req: NextRequest) {
         .filter((statement) => statement.rows.length > 0);
 
     const { quarters, quarterlyStatements } = quarterlyReport(
-        facts, fyeMonth, currency, taxonomy.income, taxonomy.balance);
+        facts, fyeMonth, currency, taxonomy.income, taxonomy.balance, taxonomy.cashflow);
 
     return NextResponse.json({
         symbol,

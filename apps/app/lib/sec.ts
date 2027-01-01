@@ -124,14 +124,19 @@ export async function cikFor(symbol: string): Promise<SecResult<string>> {
     // Class shares are written BRK.B by people and by quote feeds, but the SEC
     // writes them BRK-B.
     const candidates = [symbol, symbol.replace(/\./g, "-")]
-    const hit = Object.values(result.data).find((company) => candidates.includes(company.ticker))
-    if (!hit) {
+    const matches = new Set(Object.values(result.data)
+        .filter(company => candidates.includes(company.ticker) && Number.isSafeInteger(company.cik_str)
+            && company.cik_str > 0 && company.cik_str <= 9_999_999_999)
+        .map(company => company.cik_str))
+    if (matches.size > 1) return { status: "no-data", reason: "The SEC ticker maps to multiple issuers." }
+    const [cik] = matches
+    if (cik === undefined) {
         return {
             status: "no-data",
             reason: `${symbol} isn't in the SEC's ticker-to-company map, so we can't look up its filings.`,
         }
     }
-    return { status: "ok", data: String(hit.cik_str).padStart(10, "0") }
+    return { status: "ok", data: String(cik).padStart(10, "0") }
 }
 
 /**
