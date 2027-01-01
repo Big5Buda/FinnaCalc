@@ -2,6 +2,7 @@ import { industryForSIC } from "../public-market/classification"
 import { cikFor, secJson } from "../sec"
 import { CURATED_ETFS, symbolProfile } from "./catalog"
 import { symbolAbout } from "./profiles"
+import { issuerBusiness } from "./issuer-business"
 import profiles from "./data/sec-about.json"
 
 type BundledIssuer = {
@@ -87,6 +88,7 @@ export async function issuerAbout(symbol: string, assetType: string | undefined,
     const profile = symbolProfile(symbol)
     const bundled = Object.hasOwn(issuers, ticker) ? issuers[ticker] : null
     const sector = bundled?.sector ?? null
+    let issuerCIK = bundled?.cik ?? null
     let { sic = null, industry = null, headquarters = null, website = null } = bundled ?? {}
     if (!bundled && (!listingType || ["COMMON_STOCK", "PREFERRED_STOCK", "ADR"].includes(listingType))) {
         const cik = await cikFor(symbol)
@@ -95,6 +97,7 @@ export async function issuerAbout(symbol: string, assetType: string | undefined,
             if (submission.status === "ok") {
                 const raw = submission.data
                 if (String(raw.cik).padStart(10, "0") === cik.data && raw.tickers?.some(item => secTicker(item) === ticker)) {
+                    issuerCIK = cik.data
                     industry = raw.sicDescription ?? null
                     sic = raw.sic ?? null
                     const address = raw.addresses?.business
@@ -114,6 +117,6 @@ export async function issuerAbout(symbol: string, assetType: string | undefined,
         industry: category,
         headquarters: headquarters ?? curated?.headquarters ?? null,
         website: websiteURL(website),
-        description: curated?.description ?? (classification ? `${name} operates in ${classification.label.toLowerCase()}.` : null),
+        description: curated?.description ?? issuerBusiness(issuerCIK, sic),
     }
 }
