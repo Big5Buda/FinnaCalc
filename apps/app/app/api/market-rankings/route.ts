@@ -26,6 +26,16 @@ export async function GET(request: NextRequest) {
     if (!scope || !SCOPES.has(scope)) return unavailable()
     if (scope === "finazon-daily") {
         try {
+            const response = await fetch("https://alpaca-paper-test.finnacalc.com/api/alpaca/paper/public-market-movers", {
+                redirect: "error", signal: AbortSignal.timeout(5_000), next: { revalidate: 60 },
+            })
+            if (response.ok) return NextResponse.json(await response.json(), {
+                headers: { "Cache-Control": "public, max-age=30" },
+            })
+        } catch {
+            // Preserve the existing public rankings during a source outage.
+        }
+        try {
             const daily = await servedDailyRankings(marketDatabase())
             if (daily) return NextResponse.json(daily, {
                 headers: {
